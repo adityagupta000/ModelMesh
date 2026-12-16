@@ -93,3 +93,4 @@ modelmesh-env
 export_code.py
 
 verification/
+*.txt
