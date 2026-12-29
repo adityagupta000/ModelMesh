@@ -94,5 +94,11 @@ export_code.py
 
 verification/
 *.txt
+!/gateway/requirements.txt
+!/workers/asr/requirements.txt
+!/workers/doc_ocr/requirements.txt
+!/tests/requirements.txt
+/inference_pb2.py
+/inference_pb2_grpc.py
 md.py
 modelmesh-plan/
