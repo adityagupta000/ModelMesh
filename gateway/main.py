@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import json
 import logging
 import os
@@ -24,6 +26,8 @@ from rate_limit import check_rate_limit
 import registry
 from job_queue import enqueue_job, get_job_status as _get_job_status
 from grpc_client import call_worker_grpc
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError, ResponseError
+from queue_store import QueueConfig, QueueError, QueueFull, CapacityRisk, UnknownOutcome, expected_redis_error, memory_headroom, sweep_expired
 from schemas import (
     UserCreate,
     LoginRequest,
@@ -34,7 +38,43 @@ from schemas import (
     ModelUpdate,
 )
 
-app = FastAPI(title="ModelMesh Gateway", version="1.0.0")
+async def expiry_loop(client):
+    offset = 0
+    while True:
+        try:
+            async with asyncio.timeout(5):
+                offset = await sweep_expired(client, offset)
+        except QueueError:
+            logger.warning("Queue expiry unavailable")
+        except (RedisConnectionError, RedisTimeoutError, ResponseError) as exc:
+            if not expected_redis_error(exc):
+                raise
+            logger.warning("Queue expiry unavailable")
+        except TimeoutError:
+            logger.warning("Queue expiry pass timed out")
+        await asyncio.sleep(1)
+
+
+@asynccontextmanager
+async def lifespan(application):
+    application.state.queue_config = QueueConfig.from_env()
+    task = None
+    try:
+        await connect()
+        task = asyncio.create_task(expiry_loop(redis))
+        application.state.expiry_task = task
+        yield
+    finally:
+        try:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        finally:
+            await disconnect()
+
+
+app = FastAPI(title="ModelMesh Gateway", version="1.0.0", lifespan=lifespan)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "10485760"))
 logger = logging.getLogger(__name__)
 
@@ -60,16 +100,6 @@ for _logger_name in ("uvicorn.access", "uvicorn.error"):
         _access_logger.addFilter(_ApiKeyAccessLogFilter())
 
 
-@app.on_event("startup")
-async def startup():
-    await connect()
-
-
-@app.on_event("shutdown")
-async def shutdown():
-    await disconnect()
-
-
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
@@ -84,6 +114,27 @@ def _jwt_dep():
             raise HTTPException(401, "Invalid or expired token")
         return user_id
     return Depends(inner)
+
+
+def _queue_http_error(exc):
+    if isinstance(exc, UnknownOutcome):
+        return HTTPException(503, "Job acceptance could not be confirmed; do not assume rejection")
+    if isinstance(exc, QueueFull):
+        detail = "Queue capacity reached; try again later"
+    elif isinstance(exc, CapacityRisk):
+        detail = "Queue temporarily unavailable: insufficient safe capacity"
+    else:
+        detail = "Queue service unavailable"
+    return HTTPException(503, detail, headers={"Retry-After": "1"})
+
+
+async def _rate_limit(key):
+    try:
+        await check_rate_limit(key.id, key.rate_limit_per_min, redis)
+    except (RedisConnectionError, RedisTimeoutError, ResponseError) as exc:
+        if not expected_redis_error(exc):
+            raise
+        raise HTTPException(503, "Queue service unavailable", headers={"Retry-After": "1"}) from None
 
 
 async def route_request(endpoint: str, protocol: str, payload: bytes, filename: str = "file", model_name: str = ""):
@@ -168,7 +219,7 @@ async def infer(
     version: str | None = None,
     key: ApiKeyRecord = Depends(verify_api_key),
 ):
-    await check_rate_limit(key.id, key.rate_limit_per_min, redis)
+    await _rate_limit(key)
 
     if version is None:
         # No version pinned by the caller — apply registry-driven canary routing.
@@ -188,7 +239,10 @@ async def infer(
     if len(payload_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Upload exceeds maximum allowed size")
 
-    job_id = await enqueue_job(redis, model, payload_bytes, key.id, key.user_id)
+    try:
+        job_id = await enqueue_job(redis, model, payload_bytes, key.id, key.user_id)
+    except QueueError as exc:
+        raise _queue_http_error(exc) from None
 
     return {
         "job_id": job_id,
@@ -200,7 +254,10 @@ async def infer(
 
 @app.get("/v1/jobs/{job_id}", tags=["inference"])
 async def get_job_status(job_id: str, key: ApiKeyRecord = Depends(verify_api_key)):
-    result = await _get_job_status(redis, job_id, key.user_id)
+    try:
+        result = await _get_job_status(redis, job_id, key.user_id)
+    except QueueError as exc:
+        raise _queue_http_error(exc) from None
     if not result:
         raise HTTPException(404, "Job not found or expired")
     return result
@@ -275,16 +332,22 @@ async def health():
 @app.get("/ready", tags=["ops"])
 async def ready():
     try:
-        await database.fetch_one("SELECT 1")
-    except Exception as exc:
-        logger.warning("Readiness check failed: Postgres unavailable: %s", exc)
-        raise HTTPException(503, "Not ready: Postgres unavailable") from exc
+        async with asyncio.timeout(2):
+            await database.fetch_one("SELECT 1")
+    except Exception:
+        logger.warning("Readiness: Postgres unavailable")
+        raise HTTPException(503, "Not ready: Postgres unavailable") from None
     try:
-        await redis.ping()
+        async with asyncio.timeout(2):
+            await redis.ping()
+            await memory_headroom(redis, config=getattr(app.state, "queue_config", None))
+            task = getattr(app.state, "expiry_task", None)
+            if task is not None and task.done():
+                raise RuntimeError("expiry task stopped")
         return {"status": "ready"}
-    except Exception as exc:
-        logger.warning("Readiness check failed: Redis unavailable: %s", exc)
-        raise HTTPException(503, "Not ready: Redis unavailable") from exc
+    except Exception:
+        logger.warning("Readiness: Redis write headroom unavailable")
+        raise HTTPException(503, "Not ready: Redis capacity unavailable") from None
 
 
 # ── WebSocket streaming endpoint ─────────────────────────────────────────────
@@ -319,7 +382,7 @@ async def ws_infer(websocket: WebSocket, model_name: str):
             return
 
         # Rate limiting
-        await check_rate_limit(key_record.id, key_record.rate_limit_per_min, redis)
+        await _rate_limit(key_record)
 
         # Resolve model from registry
         version = websocket.query_params.get("version", "v1")
@@ -378,9 +441,11 @@ async def ws_infer(websocket: WebSocket, model_name: str):
 
     except WebSocketDisconnect:
         pass
+    except HTTPException as exc:
+        await websocket.send_json({"error": f"{exc.status_code}: {exc.detail}"})
     except Exception as e:
         try:
-            await websocket.send_json({"error": str(e)})
+            await websocket.send_json({"error": "Inference service unavailable"})
         except:
             pass
     finally:
