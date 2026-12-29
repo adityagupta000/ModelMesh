@@ -34,5 +34,6 @@ RUN python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out
 COPY --chown=modelmesh:modelmesh workers/shared/ /app/shared/
 COPY --chown=modelmesh:modelmesh workers/asr/ /app/
 RUN chmod +x /app/entrypoint.sh
+COPY --chown=modelmesh:modelmesh queue_store.py /app/queue_store.py
 USER modelmesh
 CMD ["./entrypoint.sh"]
