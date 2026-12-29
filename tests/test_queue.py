@@ -1,64 +1,42 @@
 import json
-from unittest.mock import AsyncMock
-
 import pytest
-
 from job_queue import enqueue_job, get_job_status
 from registry import ModelRecord
+from queue_store import stream_key, DEADLINES, PAYLOAD_BYTES
+
+pytestmark = pytest.mark.asyncio(scope="session")
 
 
-@pytest.mark.asyncio(scope="session")
-async def test_enqueue_job_stores_payload_before_stream_entry():
-    redis = AsyncMock()
-    model = ModelRecord(
-        id="model-id",
-        name="doc-ocr",
-        version="v1",
-        worker_name="doc-ocr-worker",
-        protocol="http",
-        endpoint="http://doc-ocr-worker:8001/infer",
-        status="active",
-        supports_streaming=False,
-        canary_percent=0,
-    )
-
-    job_id = await enqueue_job(redis, model, b"payload", "key-id", "owner-id")
-
-    setex_calls = redis.setex.await_args_list
-    assert setex_calls[0].args[0] == f"payload:{job_id}"
-    assert setex_calls[1].args == (f"job:{job_id}:owner", 7200, "owner-id")
-    assert setex_calls[2].args[0] == f"job:{job_id}:status"
-
-    xadd_call = redis.xadd.await_args_list[0]
-    fields = xadd_call.args[1]
-    assert "payload" not in fields
-    assert fields["job_id"] == job_id
-    assert [
-        call[0] for call in redis.mock_calls if call[0] in {"setex", "xadd"}
-    ] == ["setex", "setex", "setex", "xadd"]
+def model():
+    return ModelRecord("model-id", "doc-ocr", "v1", "doc-ocr-worker", "http", "http://unused", "active")
 
 
-@pytest.mark.asyncio(scope="session")
-async def test_job_status_is_visible_only_to_owner():
-    redis = AsyncMock()
-    redis.get.side_effect = [
-        "owner-id",
-        json.dumps({"job_id": "job-1", "status": "success"}),
-    ]
+async def test_enqueue_job_atomically_stores_payload_and_linked_stream_entry(redis_client):
+    job_id = await enqueue_job(redis_client, model(), b"payload", "key-id", "owner-id")
+    assert await redis_client.get(f"payload:{job_id}") == b"payload"
+    metadata = await redis_client.hgetall(f"job:{job_id}")
+    assert metadata[b"owner"] == b"owner-id"
+    assert await redis_client.pttl(f"job:{job_id}") == -1
+    assert 0 < await redis_client.pttl(f"payload:{job_id}") <= 3600000
+    assert await redis_client.zcard(DEADLINES) == 1
+    assert int(await redis_client.get(PAYLOAD_BYTES)) == 7
+    entries = await redis_client.xrange(stream_key("doc-ocr-worker"))
+    assert len(entries) == 1
+    entry_id, fields = entries[0]
+    assert metadata[b"entry"] == entry_id
+    assert b"payload" not in fields
+    assert fields[b"job_id"].decode() == job_id
+    assert fields[b"api_key_id"] == b"key-id"
+    assert fields[b"model_name"] == b"doc-ocr" and fields[b"model_version"] == b"v1"
+    assert json.loads(metadata[b"state"])["status"] == "queued"
 
-    result = await get_job_status(redis, "job-1", "owner-id")
 
-    assert result == {"job_id": "job-1", "status": "success"}
-    assert redis.get.await_args_list[0].args == ("job:job-1:owner",)
-    assert redis.get.await_args_list[1].args == ("result:job-1",)
+async def test_job_status_is_visible_only_to_owner(redis_client):
+    state = {"job_id": "job-1", "status": "success"}
+    await redis_client.hset("job:job-1", mapping={"owner": "owner-id", "state": json.dumps(state), "phase": "terminal"})
+    assert await get_job_status(redis_client, "job-1", "owner-id") == state
 
 
-@pytest.mark.asyncio(scope="session")
-async def test_job_status_is_hidden_from_other_users():
-    redis = AsyncMock()
-    redis.get.return_value = "owner-id"
-
-    result = await get_job_status(redis, "job-1", "another-user")
-
-    assert result is None
-    redis.get.assert_awaited_once_with("job:job-1:owner")
+async def test_job_status_is_hidden_from_other_users(redis_client):
+    await redis_client.hset("job:job-1", mapping={"owner": "owner-id", "state": json.dumps({"status": "success"}), "phase": "terminal"})
+    assert await get_job_status(redis_client, "job-1", "another-user") is None
