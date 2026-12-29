@@ -1,6 +1,6 @@
 # Testing
 
-What the 102 tests cover, what they do not, what was reproduced for this documentation, and how to use the smoke, load and latency scripts.
+What the test suite covers, what it does not, what was reproduced for this documentation, and how to use the smoke, load and latency scripts.
 
 ## Verification record
 
@@ -23,32 +23,67 @@ The 8 warnings are FastAPI deprecations for `@app.on_event("startup"/"shutdown")
 
 ## Running the tests
 
-The suite needs a **real Postgres and a real Redis**. Use a scratch database: the tests leave rows behind.
+The suite needs **real PostgreSQL 16 and Redis 7**, but no gateway or model images.
+Run from the repository root in Bash with Python 3.11. Local tests use the dedicated
+Compose project `modelmesh-tests`, its own named volumes, `modelmesh_test`, and Redis
+DB 1. Database ports bind only to loopback (defaults 15432 and 16379); they are
+separate from the normal application and `modelmesh-smoke` stacks.
+
+For an empty Docker environment, start Docker Desktop/the daemon first. Create a
+persistent virtual environment outside the checkout and install dependencies once:
 
 ```bash
-# 1. Start Postgres and Redis, published on localhost (a Compose overlay does this)
-docker compose -f docker-compose.yml -f docker-compose.test.yml up -d
-
-# 2. Create the scratch database and apply the schema
-docker compose exec -T postgres psql -U user -d postgres -c "CREATE DATABASE modelmesh_test;"
-docker compose exec -T postgres psql -U user -d modelmesh_test < db/init.sql
-for f in migrations/*.sql; do
-  docker compose exec -T postgres psql -U user -d modelmesh_test < "$f"
-done
-
-# 3. Python environment (Python 3.10+, on the Linux filesystem)
-python -m venv ~/.venvs/modelmesh && . ~/.venvs/modelmesh/bin/activate
-pip install -r tests/requirements.txt
-
-# 4. Run. The suite uses Redis database 1.
-export TEST_DATABASE_URL=postgresql://user:pass@localhost/modelmesh_test
-export TEST_REDIS_URL=redis://localhost:6379/1
-pytest -q          # then run it a second time to confirm it is repeatable
+python3.11 -m venv ~/.venvs/modelmesh-tests
+source ~/.venvs/modelmesh-tests/bin/activate
+python -m pip install -r tests/requirements.txt
+python -m pip check
+bash scripts/test_stack.sh prepare
 ```
+
+`prepare` pulls only missing PostgreSQL/Redis images, starts only those two
+services with `--no-build --wait`, creates the test database if absent, and applies
+`db/init.sql` plus sorted migrations once. It checks labels, ports, private volume
+ownership and health. It records SQL hashes in the PostgreSQL test volume, outside
+Git. An existing database without that record is refused. Edited SQL is refused;
+after reviewing appended forward migrations, explicitly set
+`MODEL_MESH_TEST_APPLY_MIGRATIONS=1` for `prepare`. Already applied migrations,
+including migration 003's ASR update, are not replayed.
+
+For repeated runs, activate the same environment and reuse the existing stack:
+
+```bash
+(
+  set -e
+  bash scripts/test_stack.sh prepare
+  source scripts/test_stack.sh env
+  bash scripts/test_stack.sh status
+  python -m pytest --collect-only -q
+  python -m pytest -q
+  bash scripts/test_stack.sh status
+  python -m pytest -q
+  bash scripts/test_stack.sh status
+)
+```
+
+On Windows use Git Bash and activate `~/.venvs/modelmesh-tests/Scripts/activate`.
+The subshell confines test-only environment variables. Set `TEST_POSTGRES_PORT`
+and `TEST_REDIS_PORT` before both helper commands to use other free loopback
+ports. Never stop another service to free a port. `status` prints container/image
+IDs without credentials; compare them across runs. Pytest never starts Docker,
+builds application images, or downloads weights. Reinstall dependencies only when
+the requirements change, and retain the pip cache.
 
 `pytest.ini` sets `asyncio_mode = auto` and `testpaths = tests`, so the scripts in the repository root (`test_ws_client.py`, `ws_latency_compare.py`) are not collected.
 
-`tests/conftest.py` generates the protobuf modules into a temporary directory from `inference.proto` at import time (so the proto file must be present), and flushes Redis database 1 before **every** test. It refuses to run that flush against any other Redis database number.
+`tests/conftest.py` generates real protobuf modules into a temporary directory from
+the tracked `inference.proto`. Before constructing clients it validates explicit
+test opt-in, loopback host, explicit test port, exact database name/number and no
+query overrides. Local mode also verifies the dedicated Compose services. These
+guards remain active under optimized Python. Redis DB 1 is reset around each test;
+never substitute a development service. The GitHub Actions workflow uses fresh
+PostgreSQL/Redis service containers, Python 3.11 and the same requirements/schema,
+without Compose or model images. It runs on pushes to `dev`/`mm/**` and PRs into
+`dev`; push checks and later PR checks are distinct.
 
 ## What the suite covers
 
@@ -65,7 +100,8 @@ pytest -q          # then run it a second time to confirm it is repeatable
 | `test_queue.py`                |       3 | Payload stored before the stream entry, job visible only to its owner                                                                                                                                                                                                                                                                                      |
 | `test_ws_client.py`            |       3 | The client script exits with the right status                                                                                                                                                                                                                                                                                                              |
 | `test_grpc_transport.py`       |       1 | A 6 MiB WAV payload crosses a real gRPC server and client                                                                                                                                                                                                                                                                                                  |
-| **Total**                      | **102** |                                                                                                                                                                                                                                                                                                                                                            |
+| `test_test_safety.py`          |      39 | Target guards, rejection before clients, optimized Python, exception cleanup and refusal to delete unexpected data |
+| **Total**                      | **141** |                                                                                                                                                                                                                                                                                                                                                            |
 
 Counts are the pytest-collected numbers, so parametrized tests count once per case.
 
@@ -84,15 +120,20 @@ Counts are the pytest-collected numbers, so parametrized tests count once per ca
 - **No coverage of the Kafka modules, the Dockerfiles, the entrypoints, the Kubernetes manifests, or the load test.**
 - **No test of `GET /v1/jobs` over HTTP**, of JWT issuance of API keys through the endpoint, or of the "full Redis" failure.
 - **Real model behaviour** (OCR accuracy, transcript quality) is not tested; the fixtures are a rendered line of text and two seconds of silence.
-- No coverage tool, linter, type checker, security scan or CI pipeline is configured.
+- No coverage tool, linter, type checker or security scan is configured. The service-backed pytest CI workflow is `.github/workflows/tests.yml`.
 
 An earlier mutation check (reported in Phase 7) confirmed two key tests fail when the behaviour is removed: dropping the admin check broke the admin test, and removing the 429 branch broke the rate-limit test.
 
 ## Test hygiene
 
-Each full run leaves rows in the test database: **one disabled `test-ocr-<hex>` model, five users and four API keys** (verified over three runs). Session fixtures create users and keys without cleanup. This is why the instructions say to use a scratch database. Reset it by recreating the database, or just delete the rows.
-
-Redis is flushed before every test, so never point `TEST_REDIS_URL` at a Redis you care about; the guard only enforces database number 1, not the host.
+Session fixtures snapshot the original seed IDs and complete row states. They
+refuse pre-existing users, keys, requests or additional models, then remove only
+new IDs with recognizable test identities during teardown, including on test
+exceptions. Unexpected data or changed original seeds cause a safe failure rather
+than a database reset. PostgreSQL and Redis clients close on teardown. The
+`test_test_safety.py` cases cover rejected targets before connectors, optimized
+Python, exception cleanup and refusal to delete unexpected data. Real models
+remain substituted; these tests make no inference-performance claim.
 
 ## The other scripts
 
