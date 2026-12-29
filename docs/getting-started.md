@@ -13,7 +13,7 @@ From a fresh clone to a first inference, with Docker Compose (the main path) or 
 | Python 3.11 with Bash (including Git Bash) | Tests and smoke client; reuse the environment from [Testing](testing.md#running-the-tests) |
 | minikube and `kubectl`               | The Kubernetes path only                                                                                                      |
 
-**Expect the first build to be slow.** On the author's Windows laptop the first `docker compose up --build` took about **51 minutes**. Later starts take seconds.
+**Expect the first build on a new builder to be slow.** On the author's Windows laptop the first `docker compose up --build` took about **51 minutes**. Later starts take seconds.
 
 ## Run with Docker Compose
 
@@ -65,6 +65,37 @@ What starts:
 | `postgres`, `redis` | not published             |
 
 The loopback worker ports are published for local debugging and are **unauthenticated**; see [Security](security.md). `db/init.sql` runs only when the Postgres volume is **empty**; if you had an older volume, apply `migrations/*.sql` by hand ([Data stores](data-stores.md#when-the-schema-is-applied)). The ClickHouse metrics store is not part of Compose, so metrics are off.
+
+## Cached images and local worker execution
+
+BuildKit keeps pip downloads in an architecture-specific cache and apt lists and
+archives in locked caches. Model downloads are cached separately, then copied into
+regular image files under the non-root runtime home before any proto or application
+source is copied. A new builder still needs dependencies and weights; a base-tag
+metadata lookup alone does not mean image bytes were downloaded again. Keep caches
+and compatible volumes. Routine starts use `docker compose up -d --no-build --wait`;
+a source change needs a normal cached build of the affected service first.
+
+All application images run as UID 10001. Generated `inference_pb2.py`,
+`inference_pb2_grpc.py` and the type stub are built into each image; startup does not
+compile protobuf. The default Whisper `tiny` model and English EasyOCR files load
+offline from `/home/modelmesh/.cache/whisper` and
+`/home/modelmesh/.EasyOCR/model`, respectively. Other explicit `WHISPER_MODEL`
+values retain normal behavior and need separate provisioning or a network download;
+the offline guarantee applies only to the default model.
+
+For explicit host development in a worker-specific environment with its model
+requirements installed, run adapters from the repository root with the workers
+namespace on the import path (ordinary pytest does not install model libraries):
+
+```bash
+PYTHONPATH="$PWD/workers" python workers/asr/consumer.py
+PYTHONPATH="$PWD/workers" python workers/doc_ocr/consumer.py
+```
+
+These commands require the appropriate `REDIS_URL` and worker configuration. Both
+adapters import `shared.consumer` and `shared.metrics`; `WORKER_NAME` overrides
+remain supported. The unused Kafka alternative and aiokafka dependency are retired.
 
 ## Create sample files
 
