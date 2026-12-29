@@ -2,87 +2,139 @@
 
 How a REST job travels from the gateway to a worker and back, what happens when something fails, and what each worker actually does. Storage details (key names, TTLs) are in [Data stores](data-stores.md).
 
-## Job lifecycle
+## Job lifecycle and admission
+
+A successful REST submission remains HTTP 200 with `job_id`, `status: queued`,
+`model` and the selected `version`. Acceptance means one Redis operation committed
+its payload, owner/state metadata, deadline, byte reservation and worker-stream
+entry. Live streams are never trimmed. Each exact worker name owns
+`inference_jobs:<worker_name>` through `<worker_name>_group`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued: gateway enqueues
-    queued --> processing: worker picks it up
-    processing --> success: inference returned
-    processing --> processing: transient error, retry (up to 3)
-    processing --> failed: permanent error, or retries exhausted
-    queued --> expired: no consumer, or payload TTL passed
+    [*] --> queued: atomic acceptance
+    queued --> processing: verified pending owner and entry
+    processing --> processing: same entry, retries after 2/4/8 seconds
+    processing --> success: first conditional completion
+    processing --> failed: invalid input or retries exhausted
+    queued --> failed: deadline reached
+    processing --> failed: deadline reached
     success --> [*]
     failed --> [*]
-    expired --> [*]
 ```
 
-| Status       | Visible to the client as                                  | Notes                                                               |
-| ------------ | --------------------------------------------------------- | ------------------------------------------------------------------- |
-| `queued`     | `{ job_id, status: "queued", model_name, model_version }` | Written by the gateway                                              |
-| `processing` | `status: "processing"`                                    | Stays `processing` during retries; it is never set back to `queued` |
-| `success`    | `{ job_id, status: "success", result: { … } }`            | Result lives 2 hours                                                |
-| `failed`     | `{ job_id, status: "failed", error: "<real message>" }`   | The error is the actual exception text, not a generic message       |
-| expired      | HTTP `404 Job not found or expired`                       | Also returned for a job that belongs to another user                |
+| Key | Meaning and lifetime |
+|---|---|
+| `payload:<id>` | Binary bytes, absent from streams and public responses; expires at the admission deadline and is deleted on terminal publication/cleanup |
+| `job:<id>` | One hash containing owner and serialized public state together, exact worker/entry, model identity, deadline, payload size and current attempt |
+| `inference:deadlines` | One active membership per queued/processing job; also retains an interrupted terminal cleanup until it can release capacity |
+| `inference:payload_bytes` | Exact reserved payload-byte sum, including pending retries; release uses the size stored in the hash even if the raw payload expired |
+| `inference_jobs:<worker>` | One live entry per accepted job until terminal cleanup ACKs/deletes that matching entry; no MAXLEN |
+| `inference_jobs_dlq` | Safe failure category and identifying model/job metadata; approximate 1,000-entry diagnostic history, not a complete failure ledger |
 
-Real result shapes (captured by running the consumer logic against Redis with stubbed inference):
+Active metadata has no blind expiry. A terminal hash retains owner and final state
+for 7,200 seconds from publication. Retrying cleanup does not refresh that original
+retention deadline or overwrite the first result. During an interrupted cleanup,
+metadata stays available so capacity can be released safely when Redis recovers.
 
-```json
-{ "job_id": "344b70d6-…", "status": "success", "result": { "text": "hi", "avg_confidence": 0.93, "line_count": 1 } }
-{ "job_id": "6857a33c-…", "status": "failed",  "error": "Invalid image data" }
-```
+## Capacity and backpressure
 
-## Consumer algorithm
+`MAX_ACTIVE_JOBS` defaults to 10,000, with legacy `STREAM_MAXLEN` fallback. It counts
+all active jobs across workers, including pending retries, rather than stream
+history. `PAYLOAD_TTL_SECONDS` defaults to 3,600 seconds from admission and defines
+the absolute completion deadline, not a silent disappearance policy. Both must be
+positive integers.
 
-Each worker container runs one consumer process. It reads **one entry at a time** (`XREADGROUP … COUNT 1 BLOCK 5000`) from the shared stream `inference_jobs`, using the consumer group `{WORKER_NAME}_group` and the consumer name `{WORKER_NAME}-{HOSTNAME}`.
+The provisional memory admission budget is 128 MiB for unlimited Redis, or 80% of
+Redis maxmemory when configured. `QUEUE_MEMORY_BUDGET_BYTES` can only lower it.
+Admission requires noeviction, measured write headroom and atomic count/byte
+checks. The atomic payload-byte boundary includes a conservative 4 KiB allowance
+per active job. This is not exact allocator or result-size accounting. Large
+results, other clients and allocator overhead still require operational reserve;
+adjust the budget downward if pressure testing shows insufficient completion room.
 
-```mermaid
-flowchart TD
-    A["Entry read from inference_jobs"] --> B{"worker_name equals<br/>this worker?"}
-    B -->|"no"| X["XACK and skip"]
-    B -->|"yes"| C["Set status processing"]
-    C --> D{"Payload key present?"}
-    D -->|"no"| P["PermanentError: payload expired"]
-    D -->|"yes"| E["Run inference"]
-    E -->|"ValueError"| P
-    E -->|"any other exception"| T["Transient failure"]
-    E -->|"ok"| S["Write result, delete status key,<br/>metric success, XACK"]
-    T --> R{"retry_count below 3?"}
-    R -->|"yes"| W["Sleep 2, 4 or 8 s inside the loop,<br/>XADD a NEW entry with retry_count + 1, XACK the old one"]
-    R -->|"no"| F
-    P --> F["Status failed with the real error, result key,<br/>DLQ entry, metric error, XACK"]
-```
+A definite refusal is HTTP 503 with `Retry-After: 1`; no accepted-job state is left
+by that refused attempt. Quota-write availability failures also produce a sanitized
+503. Existing 404, upload 413 and quota 429 behavior remains. A lost admission reply
+is different: `Job acceptance could not be confirmed; do not assume rejection`.
+That response has no retry header. Automatically repeating a POST can create a new
+job; client replay/idempotency keys are not provided.
 
-### Failure handling
+## Consumer and terminal transitions
 
-| Case                                                                          | What happens                                                                                                                                                                | Verified                                            |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| Entry for another worker                                                      | Acknowledged and skipped. **Every** worker's group sees every entry                                                                                                         | Code                                                |
-| Invalid input (`ValueError` from inference, for example "Invalid image data") | **Permanent**: no retry; status `failed` with that message; one DLQ entry; one `error` metric                                                                               | Run: 1 attempt, no sleeps, 1 DLQ entry              |
-| Payload key missing (expired)                                                 | Permanent: `payload expired`                                                                                                                                                | Code                                                |
-| Any other exception                                                           | **Transient**: up to 3 retries with sleeps of 2, 4 and 8 s, so **4 attempts** in total                                                                                      | Run: 4 attempts, sleeps `[2, 4, 8]`                 |
-| Retries exhausted                                                             | Status `failed` with the real last error; one DLQ entry; **one** `error` metric (retries write none)                                                                        | Run                                                 |
-| Worker crashes mid-job                                                        | The entry stays pending; after `RECLAIM_IDLE_MS` (default 300,000 ms) any consumer in the group reclaims it with `XAUTOCLAIM` and reprocesses it                            | Test with a real Redis; recorded live on Kubernetes |
-| Crash after writing the result but before `XACK`                              | Redelivered later and processed again (at-least-once): the result is overwritten, a duplicate metric row is possible                                                        | Reasoning from the code                             |
-| An entry that crashes the worker every time                                   | Reclaimed again and again; there is no delivery-count limit                                                                                                                 | Documented limitation                               |
-| Job enqueued, then the model is disabled                                      | Still processed. The consumer never consults the registry                                                                                                                   | Documented in Phase 2                               |
-| Registered `worker_name` has **no worker running**                            | The job is acknowledged-and-skipped by every other group and **never processed**. No error, no DLQ entry; the client sees `queued` until the status key expires, then `404` | Derived from the code and the recorded canary demo  |
-| Redis unavailable                                                             | Consumer logs the error, sleeps 1 s and retries the loop; the gateway returns 500 for enqueue                                                                               | Code                                                |
+`workers/shared/consumer.py` is shared by both runnable worker adapters. It reads
+one entry at a time from its own stream. `queue_store.py` contains the Redis-only
+admission, begin, finish, expiry and owner-read operations.
 
-A retry adds a **new** stream entry and acknowledges the old one. One job that fails after all retries therefore leaves four entries in the stream (all acknowledged).
+Before each model attempt, begin checks active membership, Redis time, exact worker
+and stream entry, pending consumer and attempt token. Ordinary retries keep that
+same pending entry and retain the existing inline waits of 2, 4 and 8 seconds. No
+retry re-appends or trims live work. Blocking retries, reclaim batches and crash
+attempt limits have not been redesigned here.
 
-### Head-of-line blocking
+Success, permanent input failure, exhausted retries and expiry use one conditional
+finish operation. A stale consumer cannot publish over a replacement attempt. The
+first terminal outcome wins. Publication precedes payload removal, ACK/deletion
+and count/byte release. A failed publication leaves the entry/reservation intact.
+Interrupted cleanup is resumable without a second release, result overwrite or
+failure diagnostic. Redis scripting provides isolation, not automatic rollback;
+admission compensates only its own checked writes. An ambiguous client reply never
+triggers speculative deletion.
 
-The backoff `sleep` runs **inside the consumer loop**, which handles one entry at a time. A job that fails transiently blocks its consumer for up to 2 + 4 + 8 = **14 seconds** of sleeping before the final failure, and other jobs wait. Scale replicas, not threads.
+Known `Invalid image data`, `Invalid audio data` and `payload expired` messages stay
+public. Other model failures become fixed `Inference failed`/`Invalid input`
+messages, with safe internal categories rather than raw exception text. Metrics
+are best effort after a winning transition and capacity cleanup. A lost reply can
+omit telemetry; telemetry failure cannot undo a result or keep capacity reserved.
 
-### Maintenance
+## Deadlines, missing workers and polling
 
-At most every 30 seconds (checked after each read, which returns within 5 s) the consumer:
+The gateway lifespan starts a bounded expiry task, selecting at most 100 due jobs
+per pass and yielding between passes. It resumes after Redis reconnection and
+rotates past unsuccessful cleanups. A restart discovers overdue jobs; no worker
+needs to be alive. Only expiry may resolve overdue work independently of its
+current consumer. A late model completion cannot turn an expired job into success.
+Owner polling also rechecks overdue active work.
 
-1. logs `Stream length: N, Pending: M` and warns if the stream is above 80% of `STREAM_MAXLEN`;
-2. reclaims stale pending entries with `XAUTOCLAIM` (batches of 10, up to 100 batches, so at most 1,000 entries per pass).
+Overdue jobs become `failed` with `Job deadline exceeded`; they do not silently
+become 404. Sweeping is bounded rather than instantaneous under a large overdue
+backlog. If all gateways/workers are down, resolution resumes when one returns.
+Gateway expiry does not emit a worker metric. After terminal retention expires,
+unknown, genuinely expired and foreign-owned IDs share the same 404 response.
 
-Reclaim also runs once at start-up. `RECLAIM_IDLE_MS` must exceed your slowest job plus the 14 s of backoff, or a healthy job can be reclaimed while it is still running.
+New records read owner and state together. Retained pre-cutover results/statuses
+use one legacy owner/result/status snapshot. A new-record owner mismatch never
+falls back to legacy keys. Existing legacy owner expiry is not extended, and
+already-trimmed legacy work is not reconstructed.
+
+`/health` stays cheap. `/ready` checks Postgres, Redis connectivity and measured
+write headroom with bounded timeouts. A full job-count boundary does not remove the
+only gateway from service: it can still serve polls. Memory pressure can make
+readiness 503 while PING and retained-result polling continue to work. Readiness
+does not establish worker availability or model health.
+
+## Cutover and rollback
+
+This procedure is for an operator's later deployment; it is never run automatically
+against a shared stack.
+
+1. Quiesce old submissions and let old workers drain the legacy `inference_jobs`.
+2. Reconcile every known accepted ID, intended-group unread work and XPENDING.
+   XLEN alone includes history and is not proof of draining. Compare stranded
+   payload/owner/status keys against the retained stream and terminal results.
+3. Preserve evidence, report irrecoverable old loss separately and stop if any
+   legacy accepted job remains unresolved. Do not copy unknown jobs or delete the
+   old stream to make a check pass.
+4. Switch both consumers and gateway together to this namespace, then resume.
+   Mixed old/new admission and workers are unsupported. Retained legacy results
+   remain owner-readable through the new gateway.
+5. Rollback also requires quiescing and draining both new worker streams, checking
+   pending entries, active count and reserved bytes. Preserve retained hashes;
+   an old gateway does not understand new-format results. Keep the new polling
+   reader available until their retention expires before a full rollback.
+
+Redis persistence and repeated model execution after crashes remain separate
+limitations. This is not an exactly-once inference or unlimited durability claim.
 
 ## The workers
 
@@ -129,7 +181,7 @@ Behaviour to be aware of:
 
 ### Supervision
 
-`entrypoint.sh` compiles the protobuf stubs, then starts the HTTP server, the gRPC server and the consumer in the background. If **any** exits, it stops the others and exits with code 1, so the container restarts (`restart: on-failure` in Compose; the Kubernetes container restart policy). On `SIGTERM` or `SIGINT` it stops the children and exits 0. Kubernetes also probes `/health` on each worker.
+Protobuf bindings are built into the images. `entrypoint.sh` starts the HTTP server, the gRPC server and the consumer in the background. If **any** exits, it stops the others and exits with code 1, so the container restarts (`restart: on-failure` in Compose; the Kubernetes container restart policy). On `SIGTERM` or `SIGINT` it stops the children and exits 0. Kubernetes also probes `/health` on each worker.
 
 ## Throughput and scaling
 
@@ -142,6 +194,7 @@ Behaviour to be aware of:
 
 Each worker writes one ClickHouse row per finished job when `CLICKHOUSE_HOST` is set. See [Data stores](data-stores.md#clickhouse).
 
-## Kafka (dormant)
+## Queue implementation
 
-`gateway/kafka_queue.py` and `workers/*/kafka_consumer.py` are not imported anywhere and not deployed. They have drifted from the Redis path: no retries, no dead-letter queue, no permanent/transient split, no reclaim, no metrics, no owner key, and a different enqueue signature. The worker's Kafka module hard-codes its worker name. They are kept and labelled dormant, not maintained. `aiokafka` is still installed in the gateway and worker images.
+The active path uses Redis, `queue_store.py` and the shared worker consumer/metric
+writer. The retired Kafka alternative is not provided.

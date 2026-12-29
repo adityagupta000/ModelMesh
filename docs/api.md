@@ -1,6 +1,6 @@
 # API
 
-The gateway's HTTP and WebSocket contract. Every example below was **captured from a running gateway** against a real Postgres and Redis during this review. Identifiers are shortened (`…`) and tokens truncated; nothing else is edited. FastAPI also serves interactive documentation at `/docs`, `/redoc` and `/openapi.json`, **without authentication**.
+The gateway's HTTP and WebSocket contract. Historical examples were captured from a running gateway; the queue admission/deadline examples below describe the current contract and are exercised by Redis-backed HTTP integration tests. Identifiers are shortened (`…`) and tokens truncated; nothing else is edited. FastAPI also serves interactive documentation at `/docs`, `/redoc` and `/openapi.json`, **without authentication**.
 
 | Endpoint                                  | Auth            | Purpose                                |
 | ----------------------------------------- | --------------- | -------------------------------------- |
@@ -142,8 +142,21 @@ Order of checks (this matters for which error you see and what counts against yo
 | 413    | `Upload exceeds maximum allowed size` (limit `MAX_UPLOAD_BYTES`, default 10 MiB; checked after the body is parsed)                                                    |
 | 422    | Missing `file` field                                                                                                                                                  |
 | 429    | `Rate limit exceeded` (no `Retry-After` or rate-limit headers)                                                                                                        |
-| 503    | `Model is currently disabled`                                                                                                                                         |
-| 500    | Unhandled error, for example **Redis refusing the write when it is full** (see [Data stores](data-stores.md#memory-limits-and-what-a-full-redis-looks-like-verified)) |
+| 503 | `Model is currently disabled`, definite queue refusal/unavailability, or an explicitly unknown acceptance outcome (see below) |
+| 500 | Unexpected programming failures; anticipated Redis quota/admission/read failures are sanitized 503s |
+
+Only committed acceptance returns the successful JSON above. A definite capacity
+refusal returns HTTP 503 with `Retry-After: 1`, for example:
+
+```json
+{"detail": "Queue capacity reached; try again later"}
+```
+
+Memory risk uses `Queue temporarily unavailable: insufficient safe capacity`;
+Redis availability/quota-write failure uses `Queue service unavailable`. A lost
+admission reply instead returns `Job acceptance could not be confirmed; do not
+assume rejection`, without Retry-After. Do not automatically resend that request:
+a new POST has a new job ID and no replay/idempotency guarantee.
 
 Pinning a version with `?version=` bypasses the canary split.
 
@@ -162,7 +175,7 @@ Requires an API key belonging to the **same user** that created the job.
 
 Later responses: `{ "job_id", "status": "processing" }` while a worker holds the job (only the initial `queued` record carries the model name and version), then `{ "job_id", "status": "success", "result": { … } }` or `{ "job_id", "status": "failed", "error": "…" }`. Result shapes per model are in [Queue and workers](queue-and-workers.md#the-workers).
 
-A missing job, an expired job and **another user's job all return the same** `404 {"detail": "Job not found or expired"}`. Results are kept about two hours, other job state about one hour.
+A missing job, an expired job and **another user's job all return the same** `404 {"detail": "Job not found or expired"}`. Active metadata remains until resolved. The default completion deadline is 3,600 seconds from admission; overdue or missing-worker jobs become failed with `Job deadline exceeded`, rather than disappearing. The final owner and state share 7,200-second retention from publication. Payloads are deleted at terminal cleanup, including when their raw TTL already elapsed. Legacy retained results remain readable with their original owner requirement; legacy owner expiry is not extended.
 
 ## WebSocket: `/v1/ws/infer/{model_name}`
 
@@ -193,7 +206,7 @@ Rejections, each sent as `{ "error": "<message>" }` followed by a close (all ver
 Notes:
 
 - **Credentials travel in the URL.** The gateway redacts `api_key=` in its own access logs, but proxies and browsers may not.
-- **Unexpected errors are returned verbatim** as `{ "error": "<exception text>" }`. Verified: when an HTTP worker returns 500, the client receives `Server error '500 Internal Server Error' for url 'http://<internal worker address>/infer'`, which discloses the worker address that `/v1/models` deliberately hides.
+- Unexpected errors return the fixed `{ "error": "Inference service unavailable" }`, without endpoint or exception details.
 - The WebSocket path is **not queued, not retried, not metered and does not use the canary.**
 - "Streaming" means the gRPC `PredictStream` call with a single final chunk; see [Queue and workers](queue-and-workers.md#grpc-servers).
 - A reference client is `test_ws_client.py` (`python test_ws_client.py <api_key> <model> <file>`); it exits non-zero on any error or timeout. `test_ws_client.html` is a browser version.
@@ -201,7 +214,7 @@ Notes:
 ## Health
 
 - `GET /health` → `200 {"status": "ok"}` always; it checks nothing.
-- `GET /ready` → `200 {"status": "ready"}` after a `SELECT 1` on Postgres and a `PING` on Redis; otherwise `503` with `Not ready: Postgres unavailable` or `Not ready: Redis unavailable`. It does **not** detect a full Redis.
+- `GET /ready` → `200 {"status": "ready"}` after bounded Postgres/Redis connectivity and measured write-headroom checks. Failure is 503 with `Not ready: Postgres unavailable` or `Not ready: Redis capacity unavailable`. A saturated job-count boundary stays ready so polling remains available. Missing workers are handled by deadlines, not this probe.
 
 ## Rate limiting
 
@@ -210,7 +223,7 @@ Per API key, a **fixed 60-second window** that starts at the key's first request
 - Rate-limited, unknown-model and oversize requests all still count.
 - A burst at the end of one window and the start of the next can reach twice the limit.
 - No `Retry-After` or `X-RateLimit-*` headers are sent.
-- If Redis is down the check raises and the request returns `500` (there is no fail-open).
+- Anticipated Redis quota-write failures return sanitized 503 with Retry-After; there is no fail-open. This is availability/backpressure, not a quota 429.
 - Registration and login are not limited.
 
 ## Limits
@@ -221,7 +234,8 @@ Per API key, a **fixed 60-second window** that starts at the key's first request
 | `rate_limit_per_min`                              | 1 to 1000 per key                                       |
 | Password length                                   | at least 8 (new registrations)                          |
 | JWT lifetime                                      | 24 hours                                                |
-| Job state lifetime                                | about 1 hour (status, payload); 2 hours (result, owner) |
+| Job state lifetime | Active deadline defaults to 3,600 s; terminal owner/state retained together for 7,200 s from publication |
+| Active queue capacity | Default 10,000 across worker streams, plus atomic payload-byte and measured memory safeguards |
 | gRPC call timeout                                 | 30 s (`Predict`), 60 s (`PredictStream`)                |
 | HTTP call from gateway to worker (WebSocket path) | 30 s                                                    |
 
@@ -230,3 +244,5 @@ Per API key, a **fixed 60-second window** that starts at the key's first request
 - `GET /v1/models/{name}` and `PATCH/DELETE /v1/models/{model_id}` share a path shape. A model **ID** passed to `GET` is treated as a name and returns `404`.
 - `GET /v1/models` is public and shows `canary_percent` and model IDs.
 - An unauthenticated caller can reach `/docs`, `/openapi.json` and register accounts.
+
+Queue key layout, retry/deadline semantics and coordinated cutover/rollback are in [Queue and workers](queue-and-workers.md). A stale completion cannot replace the first terminal result. Gateway expiry emits no worker metric; telemetry remains best effort.

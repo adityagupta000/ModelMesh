@@ -8,12 +8,17 @@ if not DATABASE_URL.strip():
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
 database = Database(DATABASE_URL)
-redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+redis = aioredis.from_url(REDIS_URL, decode_responses=False)
 
 
 async def connect():
-    await database.connect()
+    if not database.is_connected:
+        await database.connect()
 
 
 async def disconnect():
-    await database.disconnect()
+    try:
+        if database.is_connected:
+            await database.disconnect()
+    finally:
+        await redis.aclose()

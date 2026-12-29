@@ -13,6 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import asyncio
+import json
+import uuid
 from urllib.parse import urlsplit
 
 import pytest
@@ -87,6 +90,7 @@ subprocess.run(
     check=True,
 )
 
+sys.path.insert(0, ROOT)
 sys.path.insert(0, _PROTO_OUTPUT.name)
 sys.path.insert(0, os.path.join(ROOT, "workers"))
 sys.path.insert(0, os.path.join(ROOT, "gateway"))
@@ -182,13 +186,97 @@ def _clean_redis():
 # ── HTTP client ───────────────────────────────────────────────────────────────
 @pytest_asyncio.fixture(scope="session")
 async def client(db, redis_client):
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as c:
-        yield c
+    try:
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+                yield c
+    finally:
+        # The lifespan closes its clients. Reopen solely for the parent fixture's
+        # exact test-row cleanup, which then closes this connection itself.
+        if not database.is_connected:
+            await database.connect()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def queue_fault_target():
+    """One owned low-memory Redis for fault tests; never configure shared Redis."""
+    import redis.asyncio as async_redis
+    local = TEST_MODE == "local"
+    name = "modelmesh-p04-fault-redis" if local else "modelmesh-p04-fault-" + uuid.uuid4().hex[:12]
+
+    def docker(*args):
+        result = subprocess.run(["docker", *args], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError("dedicated Redis fault-service command failed; output withheld")
+        return result.stdout.strip()
+
+    found = subprocess.run(["docker", "inspect", name], capture_output=True, text=True)
+    created = found.returncode != 0
+    if created:
+        docker("run", "-d", "--pull", "never", "--name", name,
+               "--label", "modelmesh.phase=P04", "--label", "modelmesh.purpose=queue-fault-test",
+               "--memory", "64m", "--mount", "type=tmpfs,destination=/data",
+               "-p", "127.0.0.1::6379", "redis:7-alpine", "redis-server",
+               "--save", "", "--appendonly", "no", "--maxmemory", "8mb", "--maxmemory-policy", "noeviction")
+    item = json.loads(docker("inspect", name))[0]
+    labels = item["Config"]["Labels"]
+    if (labels.get("modelmesh.phase") != "P04" or labels.get("modelmesh.purpose") != "queue-fault-test"
+            or item["HostConfig"]["Memory"] != 64 * 1024 * 1024 or item["Mounts"] and any(m["Type"] != "tmpfs" for m in item["Mounts"])):
+        raise RuntimeError("refusing non-owned Redis fault container")
+    if not item["State"]["Running"]:
+        docker("start", item["Id"])
+        item = json.loads(docker("inspect", name))[0]
+    binding = item["NetworkSettings"]["Ports"]["6379/tcp"]
+    if len(binding) != 1 or binding[0]["HostIp"] != "127.0.0.1":
+        raise RuntimeError("fault Redis must have one loopback binding")
+    url = f"redis://127.0.0.1:{binding[0]['HostPort']}/0"
+    client = async_redis.Redis.from_url(url, decode_responses=False)
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                try:
+                    await client.ping()
+                    break
+                except async_redis.ConnectionError:
+                    await asyncio.sleep(0.05)
+        if (await client.info("server"))["redis_version"].split(".")[0] != "7":
+            raise RuntimeError("fault checks require Redis 7")
+        yield client, url, item["Id"]
+    finally:
+        await client.aclose()
+        if created and not local:
+            # CI-created instance only; tmpfs means no volume to remove.
+            docker("rm", "-f", item["Id"])
+
+
+@pytest.fixture
+def fault_redis(queue_fault_target):
+    client, url, container_id = queue_fault_target
+    result = subprocess.run(["docker", "inspect", container_id], capture_output=True, text=True, check=True)
+    item = json.loads(result.stdout)[0]
+    expected_port = str(urlsplit(url).port)
+    if (item["Config"]["Labels"].get("modelmesh.purpose") != "queue-fault-test"
+            or item["NetworkSettings"]["Ports"].get("6379/tcp") != [{"HostIp": "127.0.0.1", "HostPort": expected_port}]):
+        raise RuntimeError("refusing Redis fault cleanup")
+    with redis.Redis.from_url(url) as guard:
+        guard.config_set("maxmemory", 8 * 1024 * 1024)
+        guard.config_set("maxmemory-policy", "noeviction")
+        guard.flushdb()
+        try:
+            yield client
+        finally:
+            guard.config_set("maxmemory", 8 * 1024 * 1024)
+            guard.config_set("maxmemory-policy", "noeviction")
+            guard.flushdb()
+
 
 
 # ── seed a regular user + API key ─────────────────────────────────────────────
+class _TestCredential(str):
+    def __repr__(self):
+        return "<disposable test credential redacted>"
+
+
 @pytest_asyncio.fixture(scope="session")
 async def regular_user(db):
     email = f"test_{secrets.token_hex(4)}@example.com"
@@ -203,7 +291,7 @@ async def regular_user(db):
 @pytest_asyncio.fixture(scope="session")
 async def regular_key(db, regular_user) -> str:
     raw = await _auth.create_api_key(db, regular_user["id"], rate_limit_per_min=60, is_admin=False)
-    return raw
+    return _TestCredential(raw)
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -220,7 +308,7 @@ async def admin_user(db):
 @pytest_asyncio.fixture(scope="session")
 async def admin_key(db, admin_user) -> str:
     raw = await _auth.create_api_key(db, admin_user["id"], rate_limit_per_min=1000, is_admin=True)
-    return raw
+    return _TestCredential(raw)
 
 
 # ── fetch the seeded doc-ocr model id ────────────────────────────────────────
