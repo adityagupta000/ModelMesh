@@ -60,7 +60,7 @@ Solid lines are the REST job path. Dotted lines are the WebSocket path (the gate
 | Job queue    | `gateway/job_queue.py`, Redis                           | Stores the payload, owner and status, and appends a job to the shared stream `inference_jobs`            |
 | Workers      | `workers/doc_ocr/`, `workers/asr/`                      | Each container runs three processes: an HTTP server, a gRPC server and a Redis consumer                  |
 | Canary guard | `gateway/canary_guard.py`                               | Optional CLI that reads ClickHouse metrics and can reset `canary_percent` to 0                           |
-| Kafka code   | `gateway/kafka_queue.py`, `workers/*/kafka_consumer.py` | **Dormant.** Not imported, not deployed, and it has diverged from the Redis path                         |
+| Shared worker code | `workers/shared/consumer.py`, `workers/shared/metrics.py` | Both thin worker adapters use the same Redis behavior and metric writer |
 
 ## Request path 1: asynchronous job (REST)
 
@@ -136,7 +136,7 @@ How it differs from the REST path:
 
 ```mermaid
 flowchart TD
-    E["entrypoint.sh<br/>compiles protobuf stubs, then starts three processes"] --> A["uvicorn main:app<br/>HTTP :8001 or :8002"]
+    E["entrypoint.sh<br/>starts three processes; protobuf is built into the image"] --> A["uvicorn main:app<br/>HTTP :8001 or :8002"]
     E --> B["python grpc_server.py<br/>gRPC :50051"]
     E --> C["python consumer.py<br/>Redis consumer"]
     A -.->|"any process exits"| X["entrypoint kills the others<br/>and exits 1"]
@@ -150,7 +150,7 @@ Consequences:
 - **Each process loads its own copy of the model.** The ASR image loads Whisper in all three; the OCR image creates an EasyOCR reader at import in all three. Memory is therefore roughly three times a single model instance (see measured figures in [Operations](operations.md#resource-sizing)).
 - **A dead sub-process takes the container down**, so a half-working worker restarts instead of lingering.
 - Each consumer handles **one job at a time**. Throughput scales with the number of replicas, not with threads.
-- The container runs as root; there is no `USER` instruction in any Dockerfile.
+- All three application images run as UID 10001 (`modelmesh`). Worker model caches and temporary paths remain writable under the runtime home or `/tmp`. Entrypoints terminate and wait for siblings on a signal or unexpected child exit.
 
 ## Deployment shapes
 
@@ -189,7 +189,8 @@ Kubernetes manifests: 14 objects (namespace, 6 Services, 5 Deployments, 1 Statef
 | `gateway/auth.py`, `rate_limit.py`, `schemas.py`, `db.py`                              | Auth, limiter, request models, connections                            |
 | `gateway/registry.py`, `job_queue.py`, `grpc_client.py`                                | Registry SQL, Redis enqueue and job status, gRPC calls                |
 | `gateway/canary_guard.py`                                                              | Standalone guard CLI and its pure `decide()` function                 |
-| `workers/<name>/main.py, grpc_server.py, consumer.py, inference.py, metrics.py`        | The three processes, the model, the metric writer                     |
+| `workers/<name>/main.py, grpc_server.py, consumer.py, inference.py` | HTTP/gRPC processes, thin consumer adapter and model |
+| `workers/shared/consumer.py`, `workers/shared/metrics.py` | Common serial consumer and best-effort metric writer |
 | `db/init.sql`, `migrations/`, `clickhouse/init.sql`                                    | Schemas and idempotent migrations                                     |
 | `docker-compose.yml`, `docker-compose.test.yml`, `k8s/`                                | Deployment definitions                                                |
 | `scripts/smoke_test.sh`, `test_ws_client.py`, `ws_latency_compare.py`, `load-test.yml` | Smoke test, WebSocket client, latency comparison, Artillery load test |
@@ -199,8 +200,8 @@ Size: about 4,400 lines of Python (gateway 1,242, workers 1,119, tests 1,768).
 
 ## Things to know before changing code
 
-- The two worker `consumer.py` files are near-identical copies (about 240 lines each). Change both.
-- The two worker `metrics.py` files are identical.
+- Both `consumer.py` files are runnable adapters around `shared.consumer.Consumer`. They pass the worker name, inference callable, metric writer and optional ASR preload. Change shared queue code once; keep both adapter parameter sets in tests.
+- `shared.metrics` retains per-process client/cooldown state; HTTP, gRPC and consumer supervision is unchanged.
 - `gateway/main.py` and `canary_guard.py` each contain their own copy of the "highest numeric version" rule.
-- `inference.proto` is the contract between gateway and workers. It was **not in the reviewed export**; the gRPC messages documented here were inferred from the code.
-- Several files assume the generated protobuf modules exist: the gateway Dockerfile compiles them at **build** time, the worker entrypoints at **container start**.
+- `inference.proto` is the committed contract between gateway and workers and the input to build-time binding generation.
+- All three Dockerfiles generate protobuf Python modules and the type stub at **build time**, before copying application source. Runtime entrypoints do not invoke protoc. Worker source changes reuse dependency/model/proto layers; proto changes reuse dependency/model layers. Requirements changes may reinstall from shared download caches. No installed Python environment is shared between images.

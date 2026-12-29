@@ -8,6 +8,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 def load_module_from_path(unique_name, rel_path, stubs=None, monkeypatch=None):
     """Load a worker module with temporary dependency stubs."""
+    if monkeypatch is not None:
+        monkeypatch.syspath_prepend(os.path.join(ROOT, "workers"))
     for name, stub in (stubs or {}).items():
         if monkeypatch is not None:
             monkeypatch.setitem(sys.modules, name, stub)

@@ -14,7 +14,7 @@ def consumer_module(request, monkeypatch):
         inference = SimpleNamespace(extract_text=MagicMock())
         stubs = {
             "inference": inference,
-            "metrics": SimpleNamespace(log_metric=MagicMock()),
+            "shared.metrics": SimpleNamespace(log_metric=MagicMock()),
         }
         rel_path = "workers/doc_ocr/consumer.py"
         unique_name = "doc_consumer"
@@ -25,7 +25,7 @@ def consumer_module(request, monkeypatch):
         )
         stubs = {
             "inference": inference,
-            "metrics": SimpleNamespace(log_metric=MagicMock()),
+            "shared.metrics": SimpleNamespace(log_metric=MagicMock()),
         }
         rel_path = "workers/asr/consumer.py"
         unique_name = "asr_consumer"
@@ -36,7 +36,7 @@ def consumer_module(request, monkeypatch):
         stubs=stubs,
         monkeypatch=monkeypatch,
     )
-    return module, inference
+    return module.consumer, inference
 
 
 @pytest.mark.asyncio(scope="session")
@@ -167,6 +167,61 @@ def _inference_function(inference):
     return inference.transcribe
 
 
+def test_consumer_implementation_is_shared(consumer_module):
+    consumer, _ = consumer_module
+    assert type(consumer).__module__ == "shared.consumer"
+
+
+@pytest.mark.parametrize("worker,default,inference_name", [
+    ("doc_ocr", "doc-ocr-worker", "extract_text"),
+    ("asr", "asr-worker", "transcribe"),
+])
+@pytest.mark.parametrize("override", [None, "custom-worker"])
+def test_runnable_adapter_wiring(worker, default, inference_name, override, monkeypatch):
+    if override is None:
+        monkeypatch.delenv("WORKER_NAME", raising=False)
+    else:
+        monkeypatch.setenv("WORKER_NAME", override)
+    inference = SimpleNamespace(**{inference_name: MagicMock()})
+    if worker == "asr":
+        inference._load_model = MagicMock()
+    metric = MagicMock()
+    ran = []
+
+    def run(coroutine):
+        ran.append(coroutine.cr_code.co_name)
+        coroutine.close()
+
+    monkeypatch.setattr(asyncio, "run", run)
+    adapter = load_module_from_path(
+        "__main__", f"workers/{worker}/consumer.py",
+        stubs={"inference": inference, "shared.metrics": SimpleNamespace(log_metric=metric)},
+        monkeypatch=monkeypatch,
+    )
+    assert ran == ["consume_loop"]
+    assert adapter.consumer.WORKER_NAME == (override or default)
+    assert adapter.consumer.infer is getattr(inference, inference_name)
+    assert adapter.consumer.log_metric is metric
+    assert adapter.consumer.preload is (inference._load_model if worker == "asr" else None)
+
+
+@pytest.mark.asyncio(scope="session")
+async def test_preload_precedes_redis_creation(consumer_module, monkeypatch):
+    consumer, _ = consumer_module
+    events = []
+    if consumer.preload is not None:
+        monkeypatch.setattr(consumer, "preload", lambda: events.append("preload"))
+
+    def stop(*args, **kwargs):
+        events.append("redis")
+        raise RuntimeError("stop before connection")
+
+    monkeypatch.setattr(consumer.Redis, "from_url", stop)
+    with pytest.raises(RuntimeError, match="stop before connection"):
+        await consumer.consume_loop()
+    assert events == (["preload", "redis"] if consumer.preload is not None else ["redis"])
+
+
 @pytest.mark.asyncio(scope="session")
 async def test_success_logs_one_metric_after_job_succeeds(consumer_module, monkeypatch):
     module, inference = consumer_module
@@ -279,10 +334,11 @@ async def test_invalid_whisper_audio_fails_without_retry(monkeypatch):
         "workers/asr/consumer.py",
         stubs={
             "inference": inference,
-            "metrics": SimpleNamespace(log_metric=metric),
+            "shared.metrics": SimpleNamespace(log_metric=metric),
         },
         monkeypatch=monkeypatch,
     )
+    module = module.consumer
     redis = AsyncMock()
     redis.get.return_value = b"not a wav file"
     fields = {
@@ -317,8 +373,8 @@ async def test_consumer_maintenance_runs_by_elapsed_time(consumer_module, monkey
     lag = AsyncMock()
     monkeypatch.setattr(module, "reclaim_stale", reclaim)
     monkeypatch.setattr(module, "log_consumer_lag", lag)
-    if hasattr(module, "_load_model"):
-        monkeypatch.setattr(module, "_load_model", MagicMock())
+    if module.preload is not None:
+        monkeypatch.setattr(module, "preload", MagicMock())
     clock = iter([100.0, 110.0, 130.0, 130.0])
     monkeypatch.setattr(
         module, "time", SimpleNamespace(monotonic=lambda: next(clock))

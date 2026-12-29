@@ -82,10 +82,6 @@ services:
     volumes:
       - redisdata:/data
 
-  # kafka is commented out — bitnami/kafka no longer free on Docker Hub.
-  # Kafka alternative implementation exists in gateway/kafka_queue.py and
-  # workers/*/kafka_consumer.py. To re-enable, use apache/kafka:3.9.0
-  # and update env var names (remove CFG_ prefix).
 
 volumes:
   pgdata:

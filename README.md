@@ -23,7 +23,7 @@ It ships with two example workers, **`doc-ocr`** (EasyOCR) and **`asr`** (Whispe
 - **No canary, retries, queueing or metrics on the WebSocket path.**
 - **No durable Redis on Kubernetes**, no job replay tool, no multi-tenancy, no result cache.
 - **No end-to-end test and no CI pipeline.**
-- The Kafka code is **dormant** and has drifted from the Redis path.
+- The retired Kafka alternative is removed; workers share one Redis consumer and metric writer.
 
 ## How it fits together
 
@@ -49,11 +49,14 @@ Requires Docker with Compose (about 10 GB of disk; the **first build is slow**, 
 
 ```bash
 cp -n .env.example .env     # preserve an existing file; fill required values using the private-file generator in the guide
-docker compose up --build -d
+docker compose build gateway doc-ocr-worker asr-worker
+docker compose up -d --no-build --wait
 curl -s http://localhost:8000/ready          # {"status":"ready"}
 ```
 
 The gateway and worker debug ports bind only to `127.0.0.1`. Startup refuses missing database credentials or a missing, placeholder or shorter-than-32-byte JWT secret. Generate values without printing them as shown in [Getting started](docs/getting-started.md#run-with-docker-compose). Existing PostgreSQL volumes require their current role password; changing `.env` does not rotate it.
+
+Later starts reuse the existing images with `docker compose up -d --no-build --wait`. Rebuild only affected services when their source or build inputs change. BuildKit caches pip/apt downloads and default model weights; gateway and workers generate protobuf bindings at build time and run as non-root users.
 
 Then register, log in, create an API key and submit a job; the step-by-step commands, sample files, admin setup and the Kubernetes path are in [Getting started](docs/getting-started.md).
 
@@ -86,10 +89,11 @@ Measured on a real Postgres 16 and Redis 7 during this documentation review:
 
 ```
 gateway/          FastAPI gateway: main.py, auth, registry, job_queue, rate_limit,
-                  grpc_client, canary_guard.py (CLI), kafka_queue.py (dormant)
+                  grpc_client, canary_guard.py (CLI)
 workers/
-  doc_ocr/        EasyOCR worker: HTTP, gRPC, Redis consumer, metrics
-  asr/            Whisper worker: HTTP, gRPC (with PredictStream), consumer, metrics
+  doc_ocr/        EasyOCR worker: HTTP, gRPC, consumer adapter
+  asr/            Whisper worker: HTTP, gRPC (with PredictStream), consumer adapter
+  shared/         Common Redis consumer and metric writer
 db/init.sql       Postgres schema and seed models
 migrations/       Idempotent schema changes (003, 004)
 clickhouse/       Metrics table DDL (reconstructed; apply by hand)
