@@ -1,7 +1,6 @@
 import os
 import secrets
 import hashlib
-import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -13,11 +12,17 @@ from dataclasses import dataclass
 
 from db import database
 
-SECRET_KEY = os.getenv("JWT_SECRET", "change-me-in-production")
-if SECRET_KEY == "change-me-in-production":
-    logging.getLogger(__name__).warning(
-        "JWT_SECRET is using the insecure placeholder; set JWT_SECRET in production"
-    )
+def load_signing_secret() -> str:
+    value = os.getenv("JWT_SECRET", "")
+    if (len(value.strip().encode("utf-8")) < 32 or value.strip().lower() in {
+        "change-me-in-production", "your-very-long-random-secret-key-here",
+        "your-secret-key", "your-jwt-secret", "replace-me", "changeme",
+    }):
+        raise RuntimeError("JWT_SECRET must be a non-placeholder secret of at least 32 UTF-8 bytes")
+    return value
+
+
+SECRET_KEY = load_signing_secret()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours
 
