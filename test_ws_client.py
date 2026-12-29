@@ -9,13 +9,19 @@ import asyncio
 import sys
 import websockets
 import json
+import os
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 
 async def test_streaming(api_key: str, model_name: str, audio_file: str):
     """Test WebSocket streaming inference."""
-    uri = f"ws://localhost:8000/v1/ws/infer/{model_name}?api_key={api_key}&version=v1"
+    base = urlsplit(os.getenv("BASE", "http://localhost:8000"))
+    if base.scheme not in {"http", "https"} or not base.hostname or base.username or base.password:
+        raise ValueError("BASE must be an HTTP or HTTPS origin")
+    uri = urlunsplit(("wss" if base.scheme == "https" else "ws", base.netloc,
+                      f"/v1/ws/infer/{model_name}", urlencode({"api_key": api_key, "version": "v1"}), ""))
 
-    print(f"Connecting to {uri}...")
+    print("Connecting to inference socket...")
 
     async with websockets.connect(uri) as websocket:
         print("Connected!")
