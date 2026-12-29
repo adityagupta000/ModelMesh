@@ -88,6 +88,7 @@ subprocess.run(
 )
 
 sys.path.insert(0, _PROTO_OUTPUT.name)
+sys.path.insert(0, os.path.join(ROOT, "workers"))
 sys.path.insert(0, os.path.join(ROOT, "gateway"))
 
 from main import app  # noqa: E402
