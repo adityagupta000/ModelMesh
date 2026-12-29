@@ -1,4 +1,7 @@
 import logging
+import asyncio
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,6 +11,8 @@ import registry
 from conftest import auth_header
 from registry import ModelRecord
 from rate_limit import check_rate_limit
+import queue_store
+from queue_store import QueueConfig, UnknownOutcome, DEADLINES, PAYLOAD_BYTES
 
 
 pytestmark = pytest.mark.asyncio(scope="session")
@@ -346,3 +351,119 @@ async def test_job_status_lookup_uses_authenticated_user(
 
 async def _async_result(value):
     return value
+
+
+async def test_actual_http_queue_capacity_503_retry_after_and_polling(
+    monkeypatch, client, regular_key, admin_key, redis_client
+):
+    monkeypatch.setenv("MAX_ACTIVE_JOBS", "2")
+    responses = [await client.post("/v1/infer/doc-ocr", headers=auth_header(regular_key),
+                 files={"file": ("x", b"job", "application/octet-stream")}) for _ in range(3)]
+    assert [r.status_code for r in responses] == [200, 200, 503]
+    assert responses[2].json() == {"detail": "Queue capacity reached; try again later"}
+    assert responses[2].headers["retry-after"] == "1"
+    assert await redis_client.zcard(DEADLINES) == 2
+    assert int(await redis_client.get(PAYLOAD_BYTES)) == 6
+    assert (await client.get("/ready")).status_code == 200
+    job = responses[0].json()["job_id"]
+    assert responses[0].json()["status"] == "queued"
+    assert responses[0].json()["model"] == "doc-ocr" and responses[0].json()["version"] == "v1"
+    own = await client.get(f"/v1/jobs/{job}", headers=auth_header(regular_key))
+    foreign = await client.get(f"/v1/jobs/{job}", headers=auth_header(admin_key))
+    absent = await client.get("/v1/jobs/absent", headers=auth_header(regular_key))
+    assert own.status_code == 200 and own.json()["status"] == "queued"
+    assert foreign.status_code == absent.status_code == 404
+    assert foreign.json() == absent.json()
+    assert "payload" not in own.json()
+
+
+async def test_actual_oom_readiness_and_quota_503_while_polling_still_works(
+    monkeypatch, client, regular_key, regular_user, fault_redis
+):
+    await fault_redis.hset("job:retained", mapping={"owner": regular_user["id"], "phase": "terminal",
+                          "state": json.dumps({"job_id": "retained", "status": "success", "result": {}})})
+    monkeypatch.setattr(main, "redis", fault_redis)
+    await fault_redis.config_set("maxmemory", 1024 * 1024)
+    assert await fault_redis.ping()
+    assert (await client.get("/health")).status_code == 200
+    assert (await client.get("/ready")).status_code == 503
+    response = await client.post("/v1/infer/doc-ocr", headers=auth_header(regular_key), files={"file": ("x", b"x")})
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+    assert response.json() == {"detail": "Queue service unavailable"}
+    retained = await client.get("/v1/jobs/retained", headers=auth_header(regular_key))
+    assert retained.status_code == 200 and retained.json()["status"] == "success"
+    assert await fault_redis.zcard(DEADLINES) == 0
+
+
+async def test_unknown_admission_outcome_is_not_reported_as_definite_refusal(monkeypatch, client, regular_key):
+    monkeypatch.setattr(main, "enqueue_job", AsyncMock(side_effect=UnknownOutcome("admission_reply_lost")))
+    response = await client.post("/v1/infer/doc-ocr", headers=auth_header(regular_key), files={"file": ("x", b"x")})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Job acceptance could not be confirmed; do not assume rejection"}
+    assert "retry-after" not in response.headers
+
+
+async def test_programming_failure_is_not_disguised_as_backpressure(monkeypatch, client, regular_key):
+    monkeypatch.setattr(main, "enqueue_job", AsyncMock(side_effect=ValueError("programming failure")))
+    with pytest.raises(ValueError, match="programming failure"):
+        await client.post("/v1/infer/doc-ocr", headers=auth_header(regular_key), files={"file": ("x", b"x")})
+
+
+async def test_gateway_restart_resolves_overdue_jobs_and_awaits_shutdown(monkeypatch, fault_redis):
+    from fastapi import FastAPI
+    monkeypatch.setattr(main, "redis", fault_redis)
+    connect, disconnect = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(main, "connect", connect)
+    monkeypatch.setattr(main, "disconnect", disconnect)
+    application = FastAPI(lifespan=main.lifespan)
+    async with application.router.lifespan_context(application):
+        first_task = application.state.expiry_task
+    assert first_task.done()
+    await queue_store.admit_job(fault_redis, "restart-overdue", "owner", "absent-worker", "model", "custom", "v1", "key", b"x")
+    await fault_redis.hset("job:restart-overdue", "deadline", 1)
+    await fault_redis.zadd(DEADLINES, {"restart-overdue": 1})
+    observed = asyncio.Event()
+    attempts = []
+    original = queue_store.sweep_expired
+    async def sweep(client, offset=0):
+        if client is fault_redis:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise main.RedisConnectionError("injected availability failure")
+        result = await original(client, offset)
+        if client is fault_redis and await client.hget("job:restart-overdue", "phase") == b"terminal":
+            observed.set()
+        return result
+    monkeypatch.setattr(main, "sweep_expired", sweep)
+    async with application.router.lifespan_context(application):
+        async with asyncio.timeout(3):
+            await observed.wait()
+        assert (await queue_store.read_job(fault_redis, "restart-overdue", "owner"))["error"] == "Job deadline exceeded"
+    assert application.state.expiry_task.done()
+    assert connect.await_count == disconnect.await_count == 2
+    assert len(attempts) >= 2
+    assert await fault_redis.zcard(DEADLINES) == 0
+    assert int(await fault_redis.get(PAYLOAD_BYTES)) == 0
+
+
+async def test_disconnect_closes_redis_even_if_postgres_close_fails(monkeypatch):
+    import db as database_module
+    postgres = SimpleNamespace(is_connected=True, disconnect=AsyncMock(side_effect=RuntimeError("close failure")))
+    redis = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(database_module, "database", postgres)
+    monkeypatch.setattr(database_module, "redis", redis)
+    with pytest.raises(RuntimeError, match="close failure"):
+        await database_module.disconnect()
+    postgres.disconnect.assert_awaited_once()
+    redis.aclose.assert_awaited_once()
+
+
+async def test_invalid_queue_config_rejects_startup_before_connecting(monkeypatch):
+    monkeypatch.setenv("MAX_ACTIVE_JOBS", "0")
+    connect = AsyncMock()
+    monkeypatch.setattr(main, "connect", connect)
+    with pytest.raises(ValueError, match="MAX_ACTIVE_JOBS"):
+        async with main.lifespan(main.app):
+            raise AssertionError("invalid config must not start")
+    connect.assert_not_awaited()
