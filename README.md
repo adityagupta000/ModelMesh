@@ -48,10 +48,12 @@ Details: [Architecture](docs/architecture.md).
 Requires Docker with Compose (about 10 GB of disk; the **first build is slow**, about 51 minutes on the author's machine).
 
 ```bash
-cp .env.example .env        # set JWT_SECRET to a long random value
+cp -n .env.example .env     # preserve an existing file; fill required values using the private-file generator in the guide
 docker compose up --build -d
 curl -s http://localhost:8000/ready          # {"status":"ready"}
 ```
+
+The gateway and worker debug ports bind only to `127.0.0.1`. Startup refuses missing database credentials or a missing, placeholder or shorter-than-32-byte JWT secret. Generate values without printing them as shown in [Getting started](docs/getting-started.md#run-with-docker-compose). Existing PostgreSQL volumes require their current role password; changing `.env` does not rotate it.
 
 Then register, log in, create an API key and submit a job; the step-by-step commands, sample files, admin setup and the Kubernetes path are in [Getting started](docs/getting-started.md).
 
@@ -120,10 +122,12 @@ Not in the reviewed export but referenced by the project: `inference.proto`, two
 ## Tests
 
 ```bash
-export TEST_DATABASE_URL=postgresql://user:pass@localhost/modelmesh_test
-export TEST_REDIS_URL=redis://localhost:6379/1
-pip install -r tests/requirements.txt
-pytest -q                     # 102 passed, 8 warnings; run it twice
+(
+  set -e
+  bash scripts/test_stack.sh prepare
+  source scripts/test_stack.sh env
+  python -m pytest -q
+)
 ```
 
 Setup of the scratch database and Redis is in [Testing](docs/testing.md#running-the-tests).
