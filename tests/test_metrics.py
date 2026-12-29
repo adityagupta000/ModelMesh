@@ -11,8 +11,8 @@ from helpers import load_module_from_path
 def metrics_module(request, monkeypatch):
     clickhouse_connect = SimpleNamespace(get_client=MagicMock())
     paths = {
-        "doc": ("workers/doc_ocr/metrics.py", "doc_metrics"),
-        "asr": ("workers/asr/metrics.py", "asr_metrics"),
+        "doc": ("workers/shared/metrics.py", "doc_metrics"),
+        "asr": ("workers/shared/metrics.py", "asr_metrics"),
     }
     rel_path, unique_name = paths[request.param]
     module = load_module_from_path(
@@ -85,3 +85,12 @@ def test_missing_clickhouse_host_disables_metrics(metrics_module, monkeypatch):
     _log_one_metric(module)
 
     clickhouse_connect.get_client.assert_not_called()
+
+
+def test_shared_metric_instances_keep_independent_client_and_cooldown(monkeypatch):
+    first = load_module_from_path("first_worker_metrics", "workers/shared/metrics.py", monkeypatch=monkeypatch)
+    second = load_module_from_path("second_worker_metrics", "workers/shared/metrics.py", monkeypatch=monkeypatch)
+    first._client = object()
+    first._skip_until = 160.0
+    assert second._client is None
+    assert second._skip_until == 0.0
