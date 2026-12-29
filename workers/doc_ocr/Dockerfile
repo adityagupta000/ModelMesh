@@ -1,22 +1,33 @@
+# syntax=docker/dockerfile:1
 FROM python:3.11-slim
+ARG TARGETARCH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 \
-    libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=mm-apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=mm-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0
 
+ENV HOME=/home/modelmesh EASYOCR_MODULE_PATH=/home/modelmesh/.EasyOCR PYTHONUNBUFFERED=1
 WORKDIR /app
+RUN useradd --create-home --uid 10001 modelmesh \
+    && mkdir -p /home/modelmesh/.EasyOCR/model \
+    && chown -R modelmesh:modelmesh /app /home/modelmesh
 
-RUN pip install --no-cache-dir --timeout=120 --retries=5 torch torchvision --index-url https://download.pytorch.org/whl/cpu
-
+RUN --mount=type=cache,id=mm-pip-py311-${TARGETARCH},target=/root/.cache/pip \
+    PIP_CACHE_DIR=/root/.cache/pip python -m pip install --timeout=120 --retries=5 torch==2.16.0+cpu torchvision==0.29.2+cpu --index-url https://download.pytorch.org/whl/cpu
 COPY workers/doc_ocr/requirements.txt .
-RUN pip install --no-cache-dir --timeout=120 --retries=5 -r requirements.txt
+RUN --mount=type=cache,id=mm-pip-py311-${TARGETARCH},target=/root/.cache/pip \
+    PIP_CACHE_DIR=/root/.cache/pip python -m pip install --timeout=120 --retries=5 -r requirements.txt && PIP_CACHE_DIR=/root/.cache/pip python -m pip check
+RUN --mount=type=cache,id=mm-model-easyocr-en-${TARGETARCH},target=/var/cache/modelmesh/easyocr \
+    python -c "import easyocr; easyocr.Reader(['en'], gpu=False, model_storage_directory='/var/cache/modelmesh/easyocr')" \
+    && cp /var/cache/modelmesh/easyocr/*.pth /home/modelmesh/.EasyOCR/model/ \
+    && chown -R modelmesh:modelmesh /home/modelmesh
 
 COPY inference.proto .
-COPY workers/doc_ocr/ .
-
-RUN python -c "import easyocr; easyocr.Reader(['en'], gpu=False)"
-
-RUN chmod +x entrypoint.sh
-
+RUN python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out=. inference.proto \
+    && chown modelmesh:modelmesh inference_pb2.py inference_pb2.pyi inference_pb2_grpc.py
+COPY --chown=modelmesh:modelmesh workers/shared/ /app/shared/
+COPY --chown=modelmesh:modelmesh workers/doc_ocr/ /app/
+RUN chmod +x /app/entrypoint.sh
+USER modelmesh
 CMD ["./entrypoint.sh"]
