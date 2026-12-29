@@ -26,6 +26,12 @@ spec:
             - name: JWT_SECRET
               valueFrom:
                 secretKeyRef: { name: jwt-secret, key: secret }
+            - name: MAX_ACTIVE_JOBS
+              value: "10000"
+            - name: PAYLOAD_TTL_SECONDS
+              value: "3600"
+            - name: QUEUE_MEMORY_BUDGET_BYTES
+              value: ""
           livenessProbe:
             httpGet: { path: /health, port: 8000 }
             initialDelaySeconds: 5
