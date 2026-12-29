@@ -1,9 +1,74 @@
 import secrets
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from conftest import auth_header
 
 pytestmark = pytest.mark.asyncio(scope="session")
+
+
+def _fresh_process(code, values=None, stdin=None):
+    environment = {key: os.environ[key] for key in
+                   ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE")
+                   if key in os.environ}
+    environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "gateway")
+    environment["DATABASE_URL"] = "postgresql://test:test@127.0.0.1:15432/modelmesh_test"
+    environment.update(values or {})
+    return subprocess.run([sys.executable, "-c", code], env=environment, input=stdin,
+                          capture_output=True, text=True, timeout=20)
+
+
+@pytest.mark.parametrize("secret", [None, "", "   ", "change-me-in-production",
+                                    "change-me-in-production".ljust(40),
+                                    "your-very-long-random-secret-key-here", "short-secret-value"],
+                         ids=["missing", "empty", "blank", "placeholder", "padded-placeholder",
+                              "template-placeholder", "short"])
+async def test_startup_rejects_invalid_signing_secret(secret):
+    result = _fresh_process("import auth", {} if secret is None else {"JWT_SECRET": secret})
+    assert result.returncode != 0, "unsafe signing configuration accepted"
+    assert "JWT_SECRET" in result.stderr
+    if secret and secret.strip():
+        assert secret not in result.stdout + result.stderr, "signing value leaked"
+
+
+async def test_valid_secret_signing_verification_and_rotation():
+    first, second = secrets.token_urlsafe(48), secrets.token_urlsafe(48)
+    signed = _fresh_process(
+        "from auth import create_access_token,decode_token; "
+        "token=create_access_token('test-user'); "
+        "assert decode_token(token)=='test-user'; print(token)", {"JWT_SECRET": first},
+    )
+    assert signed.returncode == 0, "valid signing configuration refused"
+    checked = _fresh_process(
+        "import sys; from auth import create_access_token,decode_token; "
+        "assert decode_token(sys.stdin.read().strip()) is None; "
+        "assert decode_token(create_access_token('rotated-user'))=='rotated-user'",
+        {"JWT_SECRET": second}, signed.stdout,
+    )
+    assert checked.returncode == 0, "rotation did not invalidate the old token"
+    for result in (signed, checked):
+        assert first not in result.stdout + result.stderr, "signing value leaked"
+        assert second not in result.stdout + result.stderr, "signing value leaked"
+
+
+async def test_signing_secret_length_uses_utf8_bytes():
+    result = _fresh_process("import auth", {"JWT_SECRET": "\u00e9" * 16})
+    assert result.returncode == 0, "32 UTF-8 byte signing value refused"
+
+
+async def test_database_configuration_required_without_import_connection():
+    missing = _fresh_process("import os; os.environ.pop('DATABASE_URL',None); import db")
+    assert missing.returncode != 0
+    assert "DATABASE_URL" in missing.stderr
+    configured = _fresh_process(
+        "import databases; "
+        "databases.Database.connect=lambda *a,**k: (_ for _ in ()).throw(RuntimeError('connection during import')); "
+        "import db"
+    )
+    assert configured.returncode == 0, "database connected during import"
 
 
 async def test_register_rejects_short_password(client):

@@ -12,6 +12,9 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   export TEST_DATABASE_URL="postgresql://user:pass@127.0.0.1:${TEST_POSTGRES_PORT}/modelmesh_test"
   export TEST_REDIS_URL="redis://127.0.0.1:${TEST_REDIS_PORT}/1"
   export MODEL_MESH_TEST_MODE=local
+  export JWT_SECRET=modelmesh-tests-only-not-for-application-use
+  export POSTGRES_PASSWORD=pass
+  export COMPOSE_DISABLE_ENV_FILE=1
   return 0
 fi
 
@@ -30,6 +33,9 @@ fi
   export TEST_REDIS_PORT="${TEST_REDIS_PORT:-16379}"
   # Interpolation for unselected application services uses disposable values only.
   export JWT_SECRET=modelmesh-tests-only-not-for-application-use
+  # Preserve the existing disposable test role; ignore the operator's .env.
+  export POSTGRES_PASSWORD=pass
+  export COMPOSE_DISABLE_ENV_FILE=1
   compose=(docker compose -p modelmesh-tests -f docker-compose.yml -f docker-compose.test.yml)
 
   verify() {

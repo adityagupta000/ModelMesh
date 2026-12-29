@@ -34,6 +34,8 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       MODEL_MESH_TEST_MODE: ci
+      JWT_SECRET: modelmesh-tests-only-not-for-application-use
+      POSTGRES_PASSWORD: disposable-ci-only
       TEST_DATABASE_URL: postgresql://modelmesh_ci:disposable-ci-only@127.0.0.1:15432/modelmesh_test
       TEST_REDIS_URL: redis://127.0.0.1:16379/1
       PGHOST: 127.0.0.1

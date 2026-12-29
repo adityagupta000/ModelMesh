@@ -32,8 +32,8 @@ Everything to the right of the gateway trusts the network it sits on. There is n
 | SQL                  | Named parameters throughout; the one dynamic `UPDATE` builds its column list from a fixed allow-list                                           | `registry.py`             |
 | Public model listing | `endpoint` and `worker_name` are not returned                                                                                                  | `main.py` (verified)      |
 | Logging              | `api_key=` query values are redacted in the server's access and error logs                                                                     | `main.py`                 |
-| Secrets in config    | Database URL and JWT secret come from environment or Kubernetes Secrets; a warning is logged if the JWT secret is the placeholder              | `auth.py`, manifests      |
-| Network exposure     | Compose does not publish Postgres or Redis (only the test override does); Kubernetes uses ClusterIP for everything except the gateway NodePort | Compose, `k8s/`           |
+| Secrets in config    | Database URL and JWT secret come from environment or Kubernetes Secrets; startup rejects missing, placeholder or shorter-than-32-byte JWT secrets and requires DATABASE_URL              | `auth.py`, manifests      |
+| Network exposure     | Compose gateway/worker mappings bind to 127.0.0.1; Postgres/Redis are unpublished except isolated loopback test ports; Kubernetes uses ClusterIP for everything except the gateway NodePort | Compose, `k8s/`           |
 | Revoked keys         | Rejected on the WebSocket path too (it shares the same lookup)                                                                                 | `main.py`                 |
 
 ## Gaps
@@ -43,7 +43,7 @@ Every item was confirmed by reading the code; those marked **verified** were als
 ### Transport and exposure
 
 - **No TLS anywhere**, including gRPC, which uses insecure channels. Credentials, uploads and results cross the network in clear text. No Ingress or TLS termination exists in the manifests.
-- **Worker endpoints have no authentication.** In Compose, ports 8001, 8002, 50051 and 50052 are **published to the host**, so anyone who can reach the host can call a worker and bypass the gateway's auth and rate limit. In Kubernetes they are cluster-internal.
+- **Worker endpoints have no authentication.** In Compose, ports 8001, 8002, 50051 and 50052 bind to **127.0.0.1 for local debugging**. Local clients can still bypass the gateway's auth and rate limit. In Kubernetes they are cluster-internal.
 - **Redis has no password**, and the Kubernetes Redis has no NetworkPolicy in front of it. Anything that can reach it can read uploaded payloads and results.
 - `/docs`, `/redoc` and `/openapi.json` are served without authentication (**verified**). The app sets no security headers and no CORS policy.
 
@@ -52,7 +52,7 @@ Every item was confirmed by reading the code; those marked **verified** were als
 - **Open registration.** Anyone can create an account and API keys. Registration and login are **not rate limited**; login runs bcrypt on every attempt, so it is both brute-forceable and a CPU lever.
 - **The per-key limit is not a per-user limit.** A user chooses `rate_limit_per_min` (1 to 1000) for each key and can create unlimited keys.
 - **No key management.** No endpoint lists or revokes keys, and none creates admin keys; both are done in SQL. The `revoked` column is read but never written by the application.
-- **A placeholder JWT secret is allowed.** If `JWT_SECRET` is unset, the code logs a warning and runs; the Compose file substitutes `change-me-in-production`. A forged JWT can create API keys for any user ID.
+- **Protect the signing secret.** Startup rejects missing, blank, known placeholder and shorter-than-32-UTF-8-byte values. Compose also requires an explicit URL-safe PostgreSQL password, shared with the gateway connection URL. Keep generated values in private files; rotating JWT_SECRET invalidates existing JWTs, while changing an environment variable does not rotate an initialized PostgreSQL role.
 - **API keys travel in the WebSocket URL** (`?api_key=`). The gateway redacts its own logs; reverse proxies and browser history may not.
 - **The WebSocket is accepted before authentication.** Unauthenticated clients can hold a connection open briefly before being closed with 4401.
 - An admin can set a model's `endpoint` to **any string**. The gateway will POST user uploads to it on the WebSocket path. Admin keys are therefore powerful; treat them like root credentials. (The Phase 11 report records a local admin credential that was accidentally exposed and rotated; the guard script takes the admin key from the environment, not the command line, for this reason.)
@@ -73,7 +73,7 @@ Every item was confirmed by reading the code; those marked **verified** were als
 
 ### Deployment hygiene
 
-- **Development secrets are committed or inline**: a plaintext Postgres password in Compose, two Kubernetes Secret manifests with placeholder values (not in the reviewed export, described in the setup docs). Replace them.
+- **Keep deployment credentials private.** `.env` variants and the local Kubernetes Secret paths are ignored; `.env.example` contains no usable credentials. Previously tracked Secret material is removed from the current tree; operators must rotate any historically deployed values through a planned procedure. In namespace `modelmesh`, provision `db-secret` keys `url` and `postgres-password`, and `jwt-secret` key `secret`, from private files as shown in [Getting started](getting-started.md#run-on-kubernetes-minikube). No live cluster Secret is removed by this change.
 - **All containers run as root**; no `securityContext`, `runAsNonRoot`, read-only filesystem, resource quotas beyond requests and limits, or NetworkPolicies.
 - ClickHouse runs with `CLICKHOUSE_SKIP_USER_SETUP=1` in development (no default-user password).
 - No dependency or image scanning, and no CI pipeline.
@@ -82,12 +82,12 @@ Every item was confirmed by reading the code; those marked **verified** were als
 ## What an operator must add before real use
 
 1. **TLS** in front of the gateway (Ingress or a reverse proxy), and an internal mesh or at least a NetworkPolicy so only the gateway reaches workers, Redis and Postgres.
-2. A **real `JWT_SECRET`** (and make the gateway refuse to start without it).
+2. Generate and protect a **real `JWT_SECRET`**; startup already refuses unsafe signing configuration.
 3. **Registration control** (disable, invite-only, or rate limited) and a **per-user** request cap.
 4. A **request body size limit** at the edge.
 5. A **Redis password**, persistence and a memory policy that fails gracefully; alert on memory use because `/ready` will not.
 6. **Replace development secrets**; do not use the committed values.
-7. Do not publish worker ports; remove the host mappings in Compose or bind them to localhost.
+7. Keep worker mappings on loopback for local debugging; remove them entirely outside trusted local development.
 8. Decide **retention**: how long uploads and results may remain, and how to delete them.
 9. Remove or protect `/docs` and `/openapi.json`; stop returning raw exception text over the WebSocket.
 10. Run containers as a non-root user and add resource and image scanning to a pipeline.

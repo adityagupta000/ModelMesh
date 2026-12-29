@@ -70,7 +70,7 @@ if TEST_MODE == "local":
 # Set configuration before importing the application singletons.
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["REDIS_URL"] = TEST_REDIS_URL
-os.environ["JWT_SECRET"] = "test-secret"
+os.environ["JWT_SECRET"] = "modelmesh-tests-only-not-for-application-use"
 
 _PROTO_OUTPUT = tempfile.TemporaryDirectory(prefix="modelmesh-test-proto-")
 subprocess.run(

@@ -8,27 +8,44 @@ From a fresh clone to a first inference, with Docker Compose (the main path) or 
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | Docker with the Compose plugin       | Running the stack                                                                                                             |
 | About 10 GB of free disk             | Images: PyTorch (CPU) plus the EasyOCR and Whisper weights, which are **downloaded at image build time**                      |
-| `curl` and `jq`                      | The examples and the smoke test                                                                                               |
+| `curl` and `jq`                      | The manual HTTP examples                                                                                               |
 | Several GiB of free memory           | The OCR and ASR containers each reported about 1.1 to 1.2 GiB at rest (see [Operations](operations.md#resource-sizing))       |
-| Python 3.10 or newer on Linux or WSL | Running tests and the WebSocket client. Create the virtual environment on the Linux filesystem, not on a Windows-mounted path |
+| Python 3.11 with Bash (including Git Bash) | Tests and smoke client; reuse the environment from [Testing](testing.md#running-the-tests) |
 | minikube and `kubectl`               | The Kubernetes path only                                                                                                      |
 
 **Expect the first build to be slow.** On the author's Windows laptop the first `docker compose up --build` took about **51 minutes**. Later starts take seconds.
 
 ## Run with Docker Compose
 
+For a new local installation, create private configuration without printing values:
+
 ```bash
-# 1. Configuration. Compose reads .env automatically.
-cp .env.example .env          # if present; otherwise create .env yourself
-#    set JWT_SECRET to a long random value; without it Compose uses the
-#    insecure placeholder "change-me-in-production"
-
-# 2. Build and start everything (gateway, doc-ocr, asr, postgres, redis)
-docker compose up --build -d
-
-# 3. Wait for readiness (Postgres and Redis reachable)
-curl -s http://localhost:8000/ready        # {"status":"ready"}
+umask 077
+python - <<'PY'
+from pathlib import Path
+import os, secrets
+path = Path('.env')
+if not path.exists():
+    path.write_text(Path('.env.example').read_text())
+text = path.read_text()
+for name in ('JWT_SECRET', 'POSTGRES_PASSWORD'):
+    if name + '=\n' in text:
+        text = text.replace(name + '=\n', name + '=' + secrets.token_urlsafe(48) + '\n')
+path.write_text(text)
+os.chmod(path, 0o600)
+PY
+docker compose config --quiet
+docker compose build gateway doc-ocr-worker asr-worker
+docker compose up -d --no-build --wait
+curl -s http://127.0.0.1:8000/ready
 ```
+
+`JWT_SECRET` and `POSTGRES_PASSWORD` are required; the signing value must contain
+at least 32 UTF-8 bytes and must not be a placeholder. The same URL-safe password
+feeds PostgreSQL and the gateway URL. For an existing volume, supply the current
+role password first: generating a new environment value does not rotate a database
+role. Never delete a volume to resolve a credential mismatch. Keep `.env` variants
+private; `.env.example` contains empty required values only.
 
 | Task                           | Command                                                                                       |
 | ------------------------------ | --------------------------------------------------------------------------------------------- |
@@ -42,12 +59,12 @@ What starts:
 
 | Service             | Host ports                |
 | ------------------- | ------------------------- |
-| `gateway`           | 8000                      |
-| `doc-ocr-worker`    | 8001 (HTTP), 50051 (gRPC) |
-| `asr-worker`        | 8002 (HTTP), 50052 (gRPC) |
+| `gateway`           | 127.0.0.1:8000            |
+| `doc-ocr-worker`    | 127.0.0.1:8001 (HTTP), 127.0.0.1:50051 (gRPC) |
+| `asr-worker`        | 127.0.0.1:8002 (HTTP), 127.0.0.1:50052 (gRPC) |
 | `postgres`, `redis` | not published             |
 
-The worker ports are published for convenience and are **unauthenticated**; see [Security](security.md). `db/init.sql` runs only when the Postgres volume is **empty**; if you had an older volume, apply `migrations/*.sql` by hand ([Data stores](data-stores.md#when-the-schema-is-applied)). The ClickHouse metrics store is not part of Compose, so metrics are off.
+The loopback worker ports are published for local debugging and are **unauthenticated**; see [Security](security.md). `db/init.sql` runs only when the Postgres volume is **empty**; if you had an older volume, apply `migrations/*.sql` by hand ([Data stores](data-stores.md#when-the-schema-is-applied)). The ClickHouse metrics store is not part of Compose, so metrics are off.
 
 ## Create sample files
 
@@ -105,7 +122,7 @@ python test_ws_client.py "$API_KEY" asr fixtures/sample_audio.wav
 python test_ws_client.py "$API_KEY" doc-ocr fixtures/sample_document.jpg
 ```
 
-The client prints each message and `FINAL_RESULT=yes` on success, and exits non-zero on any error or timeout. It connects to `ws://localhost:8000` (change the script for another host).
+The client prints each message and `FINAL_RESULT=yes` on success, and exits non-zero on any error or timeout. It uses `BASE` (default `http://localhost:8000`) and maps HTTP/HTTPS to WS/WSS without printing the credential-bearing URL.
 
 ## Becoming an admin
 
@@ -120,18 +137,60 @@ Then `Authorization: Bearer $API_KEY` works on `POST/PATCH/DELETE /v1/models`. K
 
 ## Smoke test
 
+Use the isolated `modelmesh-smoke` Compose project, never the normal application
+or pytest project. Create a separate private environment file with the same
+required names as `.env.example`, fresh generated credentials, and distinct ports
+(for example gateway 18000, OCR HTTP 18001, ASR HTTP 18002 and gRPC 55051/55052).
+The private-file generator above can be applied to that file; never copy real
+application credentials. Set its path explicitly for every smoke Compose command.
+
 ```bash
-./scripts/smoke_test.sh                 # BASE defaults to http://localhost:8000
-./scripts/smoke_test.sh --latency 5     # adds a median/p95 section
+export MODEL_MESH_SMOKE_PROJECT=modelmesh-smoke
+export MODEL_MESH_SMOKE_ENV_FILE="$HOME/.config/modelmesh-smoke/.env"
+# Build once on the first run; later starts reuse the existing images and volumes.
+docker compose --env-file "$MODEL_MESH_SMOKE_ENV_FILE" -p modelmesh-smoke -f docker-compose.yml build gateway doc-ocr-worker asr-worker
+docker compose --env-file "$MODEL_MESH_SMOKE_ENV_FILE" -p modelmesh-smoke -f docker-compose.yml up -d --no-build --wait
+export BASE=http://127.0.0.1:18000
+bash scripts/smoke_test.sh
+bash scripts/smoke_test.sh                 # repeated-run cleanup and reuse proof
 ```
 
-It needs `curl`, `jq`, the fixtures, and Python with `websockets` (it looks for it in `$MODEL_MESH_PYTHON`, `$VIRTUAL_ENV`, `~/.venvs/modelmesh`, `.venv/modelmesh-env`, then `python3`). It checks health and readiness, the model list, auth, an OCR job (the text must contain `HELLO`), an ASR job, both WebSocket paths, the rate limit (a key with limit 2 must give 200, 200, 429), an admin `PATCH` and restore, and prints how long a bad upload takes to fail. The last line is `SMOKE: PASS` or `SMOKE: FAIL (n checks failed)`.
-
-Caveats: the admin check uses `docker compose exec`, so it works **only against a Compose stack**; and with `--latency` it polls every 2 seconds, so recorded times are quantised to about 2-second steps (see [Testing](testing.md#the-other-scripts)).
+Generate the sample files above first and activate the existing Python 3.11 test
+environment (`tests/requirements.txt` supplies httpx, websockets and Pillow).
+`MODEL_MESH_PYTHON` may select that interpreter explicitly. The script verifies
+BASE against the actual loopback gateway binding and checks project/volume
+ownership before creating a random disposable account. It preserves health,
+models, auth, OCR, ASR, both sockets, 429, admin PATCH and mandatory invalid-upload
+checks. It restores the exact model description (including NULL), verifies the
+original model state, and removes only that run's account and keys on exit or
+signals. Cleanup failure makes the run fail; raw client output is withheld.
+`--latency N` retains optional client-observed timings, not a throughput measure.
 
 ## Run on Kubernetes (minikube)
 
-These manifests are written for a local minikube. They have no Ingress, TLS, autoscaling or persistent Redis, and they use development secrets.
+These manifests are written for a local minikube. They have no Ingress, TLS, autoscaling or persistent Redis, and require privately provisioned Secrets.
+
+Create private input files without printing values, once for a fresh installation (for an existing PVC use its current credentials or a planned rotation):
+
+```bash
+umask 077
+python - <<'PY'
+from pathlib import Path
+import os, secrets
+folder = Path.home() / '.config' / 'modelmesh-k8s'
+folder.mkdir(parents=True, exist_ok=True)
+os.chmod(folder, 0o700)
+names = ('url', 'postgres-password', 'secret')
+if any((folder / name).exists() for name in names):
+    raise SystemExit('Private inputs exist; verify them instead of overwriting')
+password = secrets.token_urlsafe(48)
+values = (f'postgresql://user:{password}@postgres:5432/modelmesh', password, secrets.token_urlsafe(48))
+for name, value in zip(names, values):
+    path = folder / name
+    path.write_text(value)
+    os.chmod(path, 0o600)
+PY
+```
 
 ```bash
 minikube start --cpus=2 --memory=4096
@@ -145,10 +204,15 @@ docker build -t modelmesh-asr:latest     -f workers/asr/Dockerfile .
 
 # Apply, in this order
 kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/secrets.yaml                 # DB credentials: replace the dev values first
+# Provision Secrets from private files before applying services.
+kubectl create secret generic db-secret -n modelmesh \
+  --from-file=url="$HOME/.config/modelmesh-k8s/url" \
+  --from-file=postgres-password="$HOME/.config/modelmesh-k8s/postgres-password"
+kubectl create secret generic jwt-secret -n modelmesh \
+  --from-file=secret="$HOME/.config/modelmesh-k8s/secret"
 kubectl apply -f k8s/redis/
 kubectl apply -f k8s/postgres/
-kubectl apply -f k8s/gateway/                     # includes k8s/gateway/jwt-secret.yaml
+kubectl apply -f k8s/gateway/deployment.yaml -f k8s/gateway/service.yaml
 kubectl apply -f k8s/clickhouse/
 kubectl wait --for=condition=available deployment/clickhouse -n modelmesh --timeout=180s
 kubectl exec -i -n modelmesh deployment/clickhouse -- clickhouse-client --multiquery < clickhouse/init.sql
@@ -160,7 +224,8 @@ kubectl port-forward -n modelmesh svc/gateway 8000:8000
 
 Notes:
 
-- `k8s/secrets.yaml` and `k8s/gateway/jwt-secret.yaml` are referred to by the setup instructions but were **not in the reviewed export**. Check that they exist and that you have replaced the development values.
+- `db-secret` must contain `url` (gateway DATABASE_URL) and `postgres-password` (PostgreSQL role password); `jwt-secret` must contain `secret` (gateway JWT_SECRET), all in namespace `modelmesh`. Private copies at `k8s/secrets.yaml` and `k8s/gateway/jwt-secret.yaml` are ignored and must not be reapplied accidentally. The commands above avoid those files and never place values in argv.
+
 - The images use `imagePullPolicy: Never`, so `eval $(minikube docker-env)` must be run **before** building.
 - Minikube was started with `--memory=4096` in the instructions but reported about 7.58 GiB allocatable, so that figure is not a verified 4 GiB limit. The OCR pod needed a 3 GiB limit after 1.5 GiB and 2 GiB were each OOM-killed at start-up.
 - The Postgres PVC is 1 Gi on minikube's host path. Redis and ClickHouse have **no** volume.
@@ -171,7 +236,7 @@ Scale a worker with `kubectl scale deployment doc-ocr-worker -n modelmesh --repl
 
 ## Run the tests
 
-See [Testing](testing.md#running-the-tests). In short: a scratch Postgres database and Redis (a Compose overlay publishes them), `pip install -r tests/requirements.txt`, set `TEST_DATABASE_URL` and `TEST_REDIS_URL`, run `pytest -q`.
+See [Testing](testing.md#running-the-tests). Reuse the isolated test environment and run `bash scripts/test_stack.sh prepare`, then `source scripts/test_stack.sh env` inside a test subshell before `python -m pytest -q`. This supplies explicit test-only signing and database configuration without using the operator's `.env`.
 
 ## Load test
 
