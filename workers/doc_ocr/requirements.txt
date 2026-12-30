@@ -8,3 +8,4 @@ redis==5.0.4
 grpcio==1.62.0
 grpcio-tools==1.62.0
 clickhouse-connect==0.7.19
+Pillow==13.0.0

@@ -35,5 +35,6 @@ COPY --chown=modelmesh:modelmesh workers/shared/ /app/shared/
 COPY --chown=modelmesh:modelmesh workers/asr/ /app/
 RUN chmod +x /app/entrypoint.sh
 COPY --chown=modelmesh:modelmesh queue_store.py /app/queue_store.py
+COPY --chown=modelmesh:modelmesh upload_limits.py /app/upload_limits.py
 USER modelmesh
 CMD ["./entrypoint.sh"]

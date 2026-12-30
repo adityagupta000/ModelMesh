@@ -89,11 +89,11 @@ requirements installed, run adapters from the repository root with the workers
 namespace on the import path (ordinary pytest does not install model libraries):
 
 ```bash
-PYTHONPATH="$PWD/workers" python workers/asr/consumer.py
-PYTHONPATH="$PWD/workers" python workers/doc_ocr/consumer.py
+PYTHONPATH="$PWD:$PWD/workers" python workers/asr/consumer.py
+PYTHONPATH="$PWD:$PWD/workers" python workers/doc_ocr/consumer.py
 ```
 
-These commands require the appropriate `REDIS_URL` and worker configuration. Both
+These worker host commands need the repository root and workers directory on the import path, plus FFmpeg/ffprobe for ASR. They require the appropriate `REDIS_URL` and worker configuration. Both
 adapters import `shared.consumer` and `shared.metrics`; `WORKER_NAME` overrides
 remain supported. The unused Kafka alternative and aiokafka dependency are retired.
 
@@ -149,11 +149,12 @@ Expected shape of the finished job: `{"job_id": "…", "status": "success", "res
 
 ```bash
 pip install websockets
-python test_ws_client.py "$API_KEY" asr fixtures/sample_audio.wav
-python test_ws_client.py "$API_KEY" doc-ocr fixtures/sample_document.jpg
+export BASE API_KEY
+python test_ws_client.py asr fixtures/sample_audio.wav
+python test_ws_client.py doc-ocr fixtures/sample_document.jpg
 ```
 
-The client prints each message and `FINAL_RESULT=yes` on success, and exits non-zero on any error or timeout. It uses `BASE` (default `http://localhost:8000`) and maps HTTP/HTTPS to WS/WSS without printing the credential-bearing URL.
+The client requires ready before sending one whole binary file, allows 70 seconds for the result, prints the final result and `FINAL_RESULT=yes` on success, and exits non-zero on any error or timeout. It uses `BASE` (default `http://localhost:8000`) and maps HTTP/HTTPS to WS/WSS and authenticates in the first JSON frame, without a credential-bearing URL.
 
 ## Becoming an admin
 
@@ -272,3 +273,22 @@ See [Testing](testing.md#running-the-tests). Reuse the isolated test environment
 ## Load test
 
 `load-test.yml` is an Artillery scenario (5, 20 then 100 requests per second against OCR, ASR and `GET /v1/models`). It reads API keys from `load-test-vars.csv`, which is git-ignored and was not exported; create it with a header `apiKey` and one key per row. With the default rate limit of 60 per minute per key, a run at these rates will mostly measure `429` responses unless the keys have high limits. The only recorded baseline measured gateway **enqueue** latency (p50 2 ms, p95 4 ms) for accepted requests, not end-to-end inference.
+
+
+## Direct input policies
+
+Compose and the three application deployment manifests use the same defaults:
+`MAX_UPLOAD_BYTES=10485760`, OCR `MAX_IMAGE_PIXELS=16000000`, ASR
+`MAX_AUDIO_SECONDS=300`, and `MAX_STREAM_CHUNKS=64`. Multipart requests allow
+64 KiB overhead beyond the file cap, including extra fields. `ALLOW_WS_QUERY_KEY`
+starts true for old clients; migrate to first-frame authentication before setting
+it false. See [API](api.md#websocket-v1wsinfermodel_name) for closes, deadlines,
+full-file semantics and cancellation limits. No TLS layer is supplied.
+
+Rebuild the affected application images after source/configuration changes; keep
+compatible database containers, model files and build caches. This phase has no
+schema migration. Rollback switches matching prior images after direct requests
+finish and queued work is drained/reconciled; preserve volumes and credentials.
+Older socket clients remain compatible while the query switch is enabled, but
+older servers cannot accept first-frame-only credentials. Each worker still has
+separate HTTP, gRPC and consumer processes and can hold three model copies.

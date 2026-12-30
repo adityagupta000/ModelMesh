@@ -23,6 +23,8 @@ services:
       - USER_INFER_RPM=${USER_INFER_RPM:-1000}
       - REGISTER_RPM=${REGISTER_RPM:-10}
       - LOGIN_RPM=${LOGIN_RPM:-30}
+      - ALLOW_WS_QUERY_KEY=${ALLOW_WS_QUERY_KEY:-true}
+      - MAX_STREAM_CHUNKS=${MAX_STREAM_CHUNKS:-64}
     restart: on-failure
 
   doc-ocr-worker:
@@ -37,6 +39,7 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379
       - MAX_UPLOAD_BYTES=${MAX_UPLOAD_BYTES:-10485760}
+      - MAX_IMAGE_PIXELS=${MAX_IMAGE_PIXELS:-16000000}
       - WORKER_NAME=doc-ocr-worker
       - RECLAIM_IDLE_MS=${RECLAIM_IDLE_MS:-300000}
       - GRPC_MAX_WORKERS=${GRPC_MAX_WORKERS:-10}
@@ -57,6 +60,8 @@ services:
       - WHISPER_MODEL=tiny
       - REDIS_URL=redis://redis:6379
       - MAX_UPLOAD_BYTES=${MAX_UPLOAD_BYTES:-10485760}
+      - MAX_AUDIO_SECONDS=${MAX_AUDIO_SECONDS:-300}
+      - MAX_STREAM_CHUNKS=${MAX_STREAM_CHUNKS:-64}
       - WORKER_NAME=asr-worker
       - RECLAIM_IDLE_MS=${RECLAIM_IDLE_MS:-300000}
       - GRPC_MAX_WORKERS=${GRPC_MAX_WORKERS:-10}

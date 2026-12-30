@@ -15,7 +15,7 @@ The gateway's HTTP and WebSocket contract. Historical examples were captured fro
 | `DELETE /v1/models/{model_id}`            | admin API key   | Disable a model version                |
 | `POST /v1/infer/{model_name}`             | API key         | Submit an asynchronous job             |
 | `GET /v1/jobs/{job_id}`                   | API key         | Poll a job                             |
-| `WS /v1/ws/infer/{model_name}`            | API key (query) | Direct inference over a WebSocket      |
+| `WS /v1/ws/infer/{model_name}`            | API key (first frame; legacy query) | Direct inference over a WebSocket      |
 | `GET /health`, `GET /ready`               | none            | Liveness and readiness                 |
 
 ## Conventions
@@ -133,17 +133,17 @@ Order of checks (this matters for which error you see and what counts against yo
 
 1. API key (`401`).
 2. **Rate limit** (`429`). This is counted even if the request fails a later check.
-3. Model lookup (`404`, `503`).
-4. Upload read and size check (`413`).
-5. Enqueue.
+3. Header validation and bounded upload read (`422`, `413`).
+4. Optional retained idempotent replay, then model lookup (`404`, `503`).
+5. Atomic admission. A body-envelope rejection can precede authentication/parsing.
 
 | Status | `detail`                                                                                                                                                              |
 | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 401    | `Missing or invalid Authorization header` or `Invalid or revoked API key`                                                                                             |
 | 404    | `Unknown model` (also for an unknown `?version=`)                                                                                                                     |
-| 413    | `Upload exceeds maximum allowed size` (limit `MAX_UPLOAD_BYTES`, default 10 MiB; checked after the body is parsed)                                                    |
+| 413    | `Upload exceeds maximum allowed size` (limit `MAX_UPLOAD_BYTES`, default 10 MiB; bounded before multipart parsing, plus an exact file check)                                                    |
 | 422    | Missing `file` field                                                                                                                                                  |
-| 429    | `Rate limit exceeded` (no `Retry-After` or rate-limit headers)                                                                                                        |
+| 429    | `Rate limit exceeded` (`Retry-After` reflects exceeded remaining windows)                                                                                                        |
 | 503 | `Model is currently disabled`, definite queue refusal/unavailability, or an explicitly unknown acceptance outcome (see below) |
 | 500 | Unexpected programming failures; anticipated Redis quota/admission/read failures are sanitized 503s |
 
@@ -158,7 +158,7 @@ Memory risk uses `Queue temporarily unavailable: insufficient safe capacity`;
 Redis availability/quota-write failure uses `Queue service unavailable`. A lost
 admission reply instead returns `Job acceptance could not be confirmed; do not
 assume rejection`, without Retry-After. Do not automatically resend that request:
-a new POST has a new job ID and no replay/idempotency guarantee.
+an unkeyed POST creates a new job; a retained matching Idempotency-Key resolves the original job as described below.
 
 Pinning a version with `?version=` bypasses the canary split.
 
@@ -181,37 +181,108 @@ A missing job, an expired job and **another user's job all return the same** `40
 
 ## WebSocket: `/v1/ws/infer/{model_name}`
 
-Query parameters: `api_key` (required) and `version` (optional; **defaults to `v1`**, never uses the canary).
+This is direct **whole-file inference**, independent of the REST queue. It has
+no queue retry/recovery, canary selection or queued worker metrics. A persistent
+connection and a protobuf stream do not establish incremental model streaming.
+The optional `version` query defaults to `v1`; labels do not change model weights.
 
-The server accepts the connection first, then validates. Flow:
+1. Connect, then send a JSON text frame `{"api_key":"<key>"}` within 5 seconds.
+2. Require `{"status":"ready","model":"doc-ocr","protocol":"http"}` before uploading.
+3. Send exactly one binary frame containing the entire nonempty file within 30 seconds.
+4. Receive one structured final response, then the server closes normally.
 
-1. Server sends `{ "status": "ready", "model": "doc-ocr", "protocol": "http" }`.
-2. Client sends **one binary message** containing the whole file.
-3. Server replies, then closes:
+HTTP and unary gRPC return `{"result":{...},"is_final":true}`. ASR with
+`supports_streaming` returns `{"partial":"<text>","is_final":true,"confidence":0.0}`.
+The legacy confidence field is a constant default, **not Whisper confidence**.
+Silence can validly return empty text; an empty input file is invalid.
 
-| Path                                   | Reply                                                                            |
-| -------------------------------------- | -------------------------------------------------------------------------------- |
-| HTTP worker, or gRPC without streaming | `{ "result": { … }, "is_final": true }`                                          |
-| gRPC with `supports_streaming`         | One or more `{ "partial": "<text>", "is_final": <bool>, "confidence": <float> }` |
+Authentication uses the same active-key lookup and atomic account/per-key quota
+as REST. Each connection reaching that limiter consumes one request, including
+later failures. A key revoked before lookup is rejected. Authentication occurs
+once: revoking it after ready does not cancel that operation; the next connection
+must authenticate again. There is no submission idempotency on this direct path.
 
-Rejections, each sent as `{ "error": "<message>" }` followed by a close (all verified):
+`ALLOW_WS_QUERY_KEY=true` initially preserves `?api_key=` clients. Prefer first-frame
+authentication and set it false after migrating clients. Query values may remain
+in browser/proxy history despite gateway log redaction. Neither method encrypts
+the connection; TLS requires a separately configured terminating layer.
 
-| Case                             | Message                           | Close code          |
-| -------------------------------- | --------------------------------- | ------------------- |
-| No `api_key`                     | `Missing api_key query parameter` | 4401                |
-| Bad or revoked key               | `Invalid API key`                 | 4401                |
-| Unknown model or version         | `Unknown model`                   | 4404                |
-| Model disabled                   | `Model is currently disabled`     | 4503                |
-| Rate limited                     | `429: Rate limit exceeded`        | 1000 (normal close) |
-| Message above `MAX_UPLOAD_BYTES` | none                              | 1009                |
+| Rejection | Close code | Safe error object |
+| --- | --- | --- |
+| Missing, invalid or revoked credential / malformed auth | 4401 | `Authentication failed` |
+| Unknown model/version | 4404 | `Unknown model` |
+| Shared quota exceeded | 4429 | `Rate limit exceeded`, plus numeric `retry_after` seconds |
+| Disabled model / unavailable dependency | 4503 | `Inference service unavailable` |
+| File or cumulative input too large | 1009 | `Input limit exceeded` |
+| Invalid/empty/nonbinary data | 1007 | `Invalid input data` |
+| Idle/result wait expires | 1008 | `Inference connection timed out` |
+| Unexpected worker failure / worker deadline | 1011 | `Inference failed` / `Inference timed out` |
 
-Notes:
+An oversized frame can be closed by Uvicorn before the application receives it,
+with transport code 1009 and no JSON error. Disconnects do not trigger another
+send or close. Unary gRPC and worker HTTP use 30-second deadlines; gRPC streaming
+uses 60 seconds. The gateway result wait is bounded at 65 seconds. Reference
+clients allow 10 seconds for ready and 70 seconds for the final response. Client
+disconnect cancels the gateway call; it does **not** prove native inference stopped.
+Workers retain their execution slot until an already-started native call finishes.
 
-- **Credentials travel in the URL.** The gateway redacts `api_key=` in its own access logs, but proxies and browsers may not.
-- Unexpected errors return the fixed `{ "error": "Inference service unavailable" }`, without endpoint or exception details.
-- The WebSocket path is **not queued, not retried, not metered and does not use the canary.**
-- "Streaming" means the gRPC `PredictStream` call with a single final chunk; see [Queue and workers](queue-and-workers.md#grpc-servers).
-- A reference client is `test_ws_client.py` (`python test_ws_client.py <api_key> <model> <file>`); it exits non-zero on any error or timeout. `test_ws_client.html` is a browser version.
+```bash
+export BASE=http://127.0.0.1:8000
+# API_KEY is already held in your private environment; do not print it.
+export API_KEY
+python test_ws_client.py asr fixtures/sample_audio.wav
+```
+
+The legacy three positional arguments remain accepted during transition, but
+place credentials in process arguments. `test_ws_client.html` accepts a gateway
+origin and sends credentials in its first frame. Both clients require ready and
+one valid final response. Neither prints a credential-bearing URI.
+
+### Direct worker HTTP and gRPC
+
+Worker ports are unauthenticated trusted-local debugging interfaces. They bypass
+gateway quotas and must remain isolated. HTTP `/infer` accepts the existing `file`
+multipart field, returns the existing model result, and rejects malformed/empty
+input with 400, oversize with 413 and unexpected inference failure with a fixed
+500 `Inference failed`. ASR retains its supported MIME types; octet-stream remains
+accepted. Gateway HTTP routing reuses one lifespan-owned client with redirects
+disabled and a 30-second timeout; HTTP/gRPC dependency errors never forward raw
+details or internal endpoints.
+
+Both workers support unary `Predict`. ASR `PredictStream` processes independent
+complete encoded audio files per chunk, not fragments of one audio recording.
+The aggregate byte cap applies across chunks; at most `MAX_STREAM_CHUNKS=64`
+messages are accepted. Each nonempty message is processed serially, a final
+message ends the RPC, and missing/empty final data is invalid. No transcribed
+chunk history is retained. Failure terminates via a safe gRPC status, never a
+successful error transcript: invalid input `INVALID_ARGUMENT`, limit violation
+`RESOURCE_EXHAUSTED`, unexpected inference `INTERNAL`. Native RPC deadline and
+cancellation statuses remain applicable. Transport message size is the file cap
+plus 1 MiB for protobuf overhead; this headroom does not enlarge the file cap.
+No controlled comparison here establishes gRPC as faster than REST.
+
+### Upload and decoded-input policy
+
+`MAX_UPLOAD_BYTES=10485760` is the exact file cap on gateway and worker uploads,
+unary gRPC, and aggregate ASR chunks. HTTP multipart bodies have a separate cap
+of file limit plus 65,536 bytes. Extra form fields count toward that envelope.
+The ASGI guard rejects oversized Content-Length before multipart parsing, counts
+actual streamed bytes even without Content-Length, spools at most 64 KiB in RAM,
+and closes its temporary buffer on rejection/disconnect. Multipart parser cleanup
+and explicit UploadFile closes protect temporary parts; parser errors cannot
+replace a body-size rejection. A valid file exactly at the cap remains accepted.
+
+OCR checks Pillow header dimensions before OpenCV decoding and rechecks decoded
+shape against `MAX_IMAGE_PIXELS=16000000`. ASR rejects empty/truncated data and
+uses local-file ffprobe with a 10-second timeout to enforce
+`MAX_AUDIO_SECONDS=300` before Whisper. Unknown duration triggers bounded mono
+16 kHz PCM decoding through limit plus one sample; excess is rejected, never
+silently truncated. Write, validation and model failures remove temporary audio
+files. These positive demo policy values are input limits, not measured safe
+capacity. HTTP inference is offloaded with one native model call per process;
+health stays responsive while that model call is busy. HTTP, gRPC and queue remain
+separate processes and may each hold a model copy; these changes do not remove
+that memory cost.
 
 ## Health
 
@@ -316,3 +387,36 @@ then revoke the old non-admin key by ID. If all slots are occupied, revoke an
 unused key first; revocation takes effect on the next lookup. The raw key is
 shown only at creation. JWT signing-secret rotation invalidates existing JWTs
 but does not revoke API keys.
+
+## Direct-path verification snapshot
+
+On the isolated local PostgreSQL 16.16 / Redis 7.4.12 stack with Python 3.11.18,
+the complete suite passed 371 tests in 74.96 seconds and the focused direct,
+authentication, quota, queue, recovery and idempotency modules passed 299 tests
+in 67.72 seconds, with zero failures/skips or pytest warnings. Run
+`bash scripts/test_stack.sh prepare`, then `source scripts/test_stack.sh env`
+in a subshell and `python -m pytest -q`; run the seven direct modules listed in
+the test directory separately for focused diagnosis. The 6 MiB unary regression
+uses real gRPC transport and a controlled payload-size service, not real ASR of
+that large file. Deadline/concurrency tests use event-controlled model substitutes.
+
+Separate real model checks used the generated 13,308-byte HELLO JPEG and
+64,044-byte two-second silence WAV. Worker HTTP and unary gRPC succeeded for both;
+valid inputs padded to exactly 10,485,760 bytes succeeded over worker HTTP.
+Gateway WebSockets succeeded for both models through both HTTP and gRPC backends.
+The HTML script ran against real WebSockets with a minimal DOM/FileReader adapter;
+visual browser layout was not exercised. Real ASR returned empty text for silence.
+Two independent ASR chunks produced two replies with final flags false/true.
+Temporary-file inventories were unchanged afterward. Real ffprobe/FFmpeg accepted
+a two-second fixture at a two-second configured cap and rejected it at 1.9999375
+seconds, including a metadata-hidden fallback trial. Real Pillow/OpenCV accepted
+16,000,000 pixels and rejected 16,004,000; model execution was substituted for
+these large uniform-image boundary cases.
+
+Two final complete real smoke runs passed in 20.36/14.12 seconds; intentional
+interruption after privileged mutation passed cleanup/restoration acceptance in
+14.43 seconds. Model rows, temporary accounts/keys, test sentinels and resource
+identities were checked before/after. An oversized socket frame actually closed
+at the transport with 1009 and no JSON error. Missing authentication actually
+closed with 4401 after 5.005 seconds. These are single local correctness/smoke
+observations, not transport benchmarks, accuracy results or capacity guarantees.

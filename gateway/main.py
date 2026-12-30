@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress, aclosing
 import json
 import logging
 import os
@@ -30,6 +30,7 @@ from rate_limit import check_rate_limit, check_auth_limit, positive_policy
 import registry
 from job_queue import enqueue_job, enqueue_idempotent, replay_job, request_identity, get_job_status as _get_job_status
 from grpc_client import call_worker_grpc
+from upload_limits import UploadBodyLimit
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError, ResponseError
 from queue_store import QueueConfig, QueueError, QueueFull, CapacityRisk, UnknownOutcome, IdempotencyConflict, expected_redis_error, memory_headroom, sweep_expired
 from schemas import (
@@ -66,6 +67,8 @@ async def lifespan(application):
     for name, default in [('MAX_ACTIVE_KEYS_PER_USER', 5), ('USER_INFER_RPM', 1000), ('REGISTER_RPM', 10), ('LOGIN_RPM', 30)]:
         positive_policy(name, default)
     task = None
+    client = httpx.AsyncClient(timeout=30.0, follow_redirects=False)
+    application.state.http_client = client
     try:
         await connect()
         task = asyncio.create_task(expiry_loop(redis))
@@ -78,11 +81,18 @@ async def lifespan(application):
                 with suppress(asyncio.CancelledError):
                     await task
         finally:
-            await disconnect()
+            try:
+                await client.aclose()
+            finally:
+                await disconnect()
 
 
 app = FastAPI(title="ModelMesh Gateway", version="1.0.0", lifespan=lifespan)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "10485760"))
+app.add_middleware(UploadBodyLimit, max_file_bytes=MAX_UPLOAD_BYTES, paths=('/v1/infer/',))
+WS_AUTH_TIMEOUT = 5.0
+WS_UPLOAD_TIMEOUT = 30.0
+WS_RESULT_TIMEOUT = 65.0
 logger = logging.getLogger(__name__)
 _bcrypt_slots = asyncio.Semaphore(4)
 
@@ -177,13 +187,27 @@ async def _rate_limit(key):
         raise HTTPException(503, "Queue service unavailable", headers={"Retry-After": "1"}) from None
 
 
-async def route_request(endpoint: str, protocol: str, payload: bytes, filename: str = "file", model_name: str = ""):
+async def route_request(endpoint: str, protocol: str, payload: bytes, filename: str = "file", model_name: str = "", client=None):
     if protocol == "http":
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        try:
+            client = client if client is not None else app.state.http_client
             files = {"file": (filename, payload, "application/octet-stream")}
             resp = await client.post(endpoint, files=files)
             resp.raise_for_status()
-            return resp.json()
+            result = resp.json()
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except httpx.TimeoutException:
+            raise HTTPException(504, 'Inference timed out') from None
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {400, 413, 422}:
+                raise HTTPException(413 if exc.response.status_code == 413 else 400, 'Invalid input data') from None
+            raise HTTPException(502, 'Inference failed') from None
+        except httpx.RequestError:
+            raise HTTPException(503, 'Inference service unavailable') from None
+        except (ValueError, TypeError):
+            raise HTTPException(502, 'Invalid worker response') from None
     elif protocol == "grpc":
         return await call_worker_grpc(endpoint, model_name, payload)
     else:
@@ -282,7 +306,10 @@ async def infer(
         if (len(idempotency_key) != 1 or not 1 <= len(idempotency_key[0]) <= 128
                 or any(not 33 <= ord(char) <= 126 for char in idempotency_key[0])):
             raise HTTPException(422, "Idempotency-Key must be one value of 1–128 visible ASCII characters")
-    payload_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    try:
+        payload_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    finally:
+        await file.close()
     if len(payload_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Upload exceeds maximum allowed size")
     if idempotency_key is not None:
@@ -431,104 +458,112 @@ async def ready():
 
 # ── WebSocket streaming endpoint ─────────────────────────────────────────────
 
-@app.websocket("/v1/ws/infer/{model_name}")
+@app.websocket('/v1/ws/infer/{model_name}')
 async def ws_infer(websocket: WebSocket, model_name: str):
-    """
-    WebSocket endpoint for streaming inference.
-
-    Query params:
-        api_key: API key for authentication
-        version: Model version (default: v1)
-
-    Sends partial results as JSON messages: {"partial": result, "is_final": bool}
-    """
+    """Authenticate once, accept one complete binary file, return one final result."""
     await websocket.accept()
+    disconnected = False
+    close_code = 1000
+    error = None
+    retry_after = None
+
+    async def receive(timeout):
+        message = await asyncio.wait_for(websocket.receive(), timeout)
+        if message['type'] == 'websocket.disconnect':
+            raise WebSocketDisconnect(message.get('code', 1000))
+        return message
+
+    async def execute(model, data):
+        if model.protocol == 'grpc' and model.supports_streaming:
+            from grpc_client import stream_worker_grpc
+            async def chunks():
+                yield data, 1, True
+            async with aclosing(stream_worker_grpc(model.endpoint, model.name, chunks())) as results:
+                async for result in results:
+                    if result.get('is_final') is True and isinstance(result.get('text'), str):
+                        return {'partial': result['text'], 'confidence': 0.0, 'is_final': True}
+                    raise HTTPException(502, 'Invalid worker response')
+            raise HTTPException(502, 'Missing final worker response')
+        result = await route_request(model.endpoint, model.protocol, data,
+                                     model_name=model.name, client=app.state.http_client)
+        return {'result': result, 'is_final': True}
 
     try:
-        # Authenticate via query param
-        api_key = websocket.query_params.get("api_key")
-        if not api_key:
-            await websocket.send_json({"error": "Missing api_key query parameter"})
-            await websocket.close(code=4401)
-            return
-
-        # Verify API key
-        key_record = await lookup_key(database, api_key)
-
-        if not key_record:
-            await websocket.send_json({"error": "Invalid API key"})
-            await websocket.close(code=4401)
-            return
-
-        # Rate limiting
-        await _rate_limit(key_record)
-
-        # Resolve model from registry
-        version = websocket.query_params.get("version", "v1")
-        model = await registry.get_model(database, model_name, version)
-
-        if not model:
-            await websocket.send_json({"error": "Unknown model"})
-            await websocket.close(code=4404)
-            return
-
-        if model.status != "active":
-            await websocket.send_json({"error": "Model is currently disabled"})
-            await websocket.close(code=4503)
-            return
-
-        # Send ready signal
-        await websocket.send_json({"status": "ready", "model": model.name, "protocol": model.protocol})
-
-        # Handle streaming based on protocol
-        if model.protocol == "grpc" and model.supports_streaming:
-            from grpc_client import stream_worker_grpc
-
-            chunk_count = 0
-
-            async def chunk_generator():
-                nonlocal chunk_count
-                try:
-                    while True:
-                        data = await websocket.receive_bytes()
-                        if len(data) > MAX_UPLOAD_BYTES:
-                            await websocket.close(code=1009)
-                            return
-                        chunk_count += 1
-                        is_final = True  # simplified: one chunk for now
-                        yield data, chunk_count, is_final
-                        if is_final:
-                            break
-                except WebSocketDisconnect:
-                    pass
-
-            async for partial_result in stream_worker_grpc(model.endpoint, model.name, chunk_generator()):
-                await websocket.send_json({
-                    "partial": partial_result.get("text", ""),
-                    "is_final": partial_result.get("is_final", False),
-                    "confidence": partial_result.get("confidence", 0.0)
-                })
-
+        api_key = websocket.query_params.get('api_key')
+        if api_key is not None:
+            if os.getenv('ALLOW_WS_QUERY_KEY', 'true').lower() not in {'1', 'true', 'yes'}:
+                raise HTTPException(401, 'First-frame authentication required')
         else:
-            # Covers: http protocol, AND grpc protocol without streaming support (e.g. doc-ocr)
-            data = await websocket.receive_bytes()
-            if len(data) > MAX_UPLOAD_BYTES:
-                await websocket.close(code=1009)
-                return
-            result = await route_request(model.endpoint, model.protocol, data, model_name=model.name)
-            await websocket.send_json({"result": result, "is_final": True})
-
+            try:
+                message = await receive(WS_AUTH_TIMEOUT)
+                text = message.get('text', '')
+                if not isinstance(text, str) or len(text.encode('utf-8')) > 4096:
+                    raise ValueError
+                auth = json.loads(text)
+                api_key = auth.get('api_key') if isinstance(auth, dict) else None
+            except (TimeoutError, ValueError, TypeError):
+                raise HTTPException(401, 'Invalid authentication message') from None
+        if not isinstance(api_key, str) or not api_key or len(api_key) > 4096:
+            raise HTTPException(401, 'Missing or invalid API key')
+        key = await _auth_db(lookup_key(database, api_key))
+        if key is None:
+            raise HTTPException(401, 'Invalid API key')
+        await _rate_limit(key)
+        model = await _auth_db(registry.get_model(
+            database, model_name, websocket.query_params.get('version', 'v1')))
+        if model is None:
+            raise HTTPException(404, 'Unknown model')
+        if model.status != 'active':
+            raise HTTPException(503, 'Model is currently disabled')
+        await asyncio.wait_for(websocket.send_json(
+            {'status': 'ready', 'model': model.name, 'protocol': model.protocol}), WS_AUTH_TIMEOUT)
+        message = await receive(WS_UPLOAD_TIMEOUT)
+        data = message.get('bytes')
+        if data is None or not data:
+            raise HTTPException(400, 'Invalid input data')
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, 'File too large')
+        inference = asyncio.create_task(execute(model, data))
+        following = asyncio.create_task(receive(WS_RESULT_TIMEOUT))
+        try:
+            done, _ = await asyncio.wait({inference, following}, timeout=WS_RESULT_TIMEOUT,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if following in done:
+                await following
+                raise HTTPException(400, 'Only one binary file is accepted')
+            if inference not in done:
+                raise TimeoutError
+            await asyncio.wait_for(websocket.send_json(await inference), WS_AUTH_TIMEOUT)
+        finally:
+            inference.cancel()
+            following.cancel()
+            for task in (inference, following):
+                with suppress(asyncio.CancelledError, WebSocketDisconnect, HTTPException, TimeoutError):
+                    await task
     except WebSocketDisconnect:
-        pass
+        disconnected = True
     except HTTPException as exc:
-        await websocket.send_json({"error": f"{exc.status_code}: {exc.detail}"})
-    except Exception as e:
-        try:
-            await websocket.send_json({"error": "Inference service unavailable"})
-        except:
-            pass
+        close_code = {401: 4401, 404: 4404, 429: 4429, 503: 4503,
+                      413: 1009, 400: 1007, 422: 1007}.get(exc.status_code, 1011)
+        error = {401: 'Authentication failed', 404: 'Unknown model',
+                 429: 'Rate limit exceeded', 503: 'Inference service unavailable',
+                 413: 'Input limit exceeded', 400: 'Invalid input data',
+                 422: 'Invalid input data', 504: 'Inference timed out'}.get(
+                     exc.status_code, 'Inference failed')
+        if exc.status_code == 429:
+            retry_after = max(1, int((exc.headers or {}).get('Retry-After', '1')))
+    except TimeoutError:
+        close_code, error = 1008, 'Inference connection timed out'
+    except Exception:
+        close_code, error = 1011, 'Inference failed'
     finally:
-        try:
-            await websocket.close()
-        except:
-            pass
+        if not disconnected:
+            try:
+                if error is not None:
+                    response = {'error': error}
+                    if retry_after is not None:
+                        response['retry_after'] = retry_after
+                    await asyncio.wait_for(websocket.send_json(response), WS_AUTH_TIMEOUT)
+                await asyncio.wait_for(websocket.close(code=close_code), WS_AUTH_TIMEOUT)
+            except (WebSocketDisconnect, RuntimeError, OSError, TimeoutError):
+                pass

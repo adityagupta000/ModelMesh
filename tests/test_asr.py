@@ -34,6 +34,12 @@ def asr_module(monkeypatch):
         stubs={"whisper": whisper_stub},
         monkeypatch=monkeypatch,
     )
+    # Unit models remain substituted; real ffprobe/model calls run in smoke images.
+    import subprocess
+    module.subprocess = SimpleNamespace(
+        run=MagicMock(return_value=SimpleNamespace(stdout=b'{"streams":[{"duration":"1"}]}')),
+        SubprocessError=subprocess.SubprocessError,
+    )
     return module, whisper_stub
 
 
@@ -74,7 +80,7 @@ def test_unrelated_model_runtime_error_is_not_reclassified(asr_module):
     whisper_stub.load_model.return_value = mock_model
 
     with pytest.raises(RuntimeError, match="model execution failed"):
-        module.transcribe(b"audio")
+        module.transcribe(_make_silence_wav())
 
 
 @pytest.mark.asyncio(scope="session")
@@ -92,6 +98,7 @@ async def test_asr_http_endpoint_returns_400_for_invalid_audio(monkeypatch):
     upload = SimpleNamespace(
         content_type="audio/wav",
         read=AsyncMock(return_value=b"not a wav file"),
+        close=AsyncMock(),
     )
 
     with pytest.raises(HTTPException) as exc:
@@ -99,3 +106,57 @@ async def test_asr_http_endpoint_returns_400_for_invalid_audio(monkeypatch):
 
     assert exc.value.status_code == 400
     assert exc.value.detail == "Invalid audio data"
+
+@pytest.mark.parametrize('duration,accepted',[('300',True),('300.0001',False)])
+def test_audio_duration_boundary_before_model(asr_module,monkeypatch,duration,accepted):
+    module,whisper=asr_module
+    module.subprocess.run.return_value.stdout=('{"streams":[{"duration":"'+duration+'"}]}').encode()
+    if accepted:module.transcribe(_make_silence_wav());whisper.load_model.assert_called_once()
+    else:
+        with pytest.raises(ValueError,match='duration limit'):module.transcribe(_make_silence_wav())
+        whisper.load_model.assert_not_called()
+    args=module.subprocess.run.call_args.args[0]
+    assert args[0]=='ffprobe' and '-protocol_whitelist' in args
+    assert module.subprocess.run.call_args.kwargs['timeout']==10
+
+
+@pytest.mark.parametrize('samples,accepted',[(16000,True),(16001,False),(0,False)])
+def test_missing_duration_bounded_decode(asr_module,monkeypatch,samples,accepted):
+    module,whisper=asr_module
+    monkeypatch.setattr(module,'MAX_AUDIO_SECONDS',1)
+    module.subprocess.run.side_effect=[SimpleNamespace(stdout=b'{"streams":[{}]}'),SimpleNamespace(stdout=b'\0'*(samples*2))]
+    if accepted:module.transcribe(_make_silence_wav())
+    else:
+        with pytest.raises(ValueError):module.transcribe(_make_silence_wav())
+        whisper.load_model.assert_not_called()
+    args=module.subprocess.run.call_args.args[0]
+    assert args[0]=='ffmpeg' and args[args.index('-t')+1]==str(16001/16000)
+    assert '-nostdin' in args and args[-1]=='pipe:1'
+
+
+def test_audio_write_failure_and_runtime_cleanup(asr_module,monkeypatch,tmp_path):
+    module,whisper=asr_module
+    paths=[]
+    real=module.tempfile.NamedTemporaryFile
+    def tempfile(**kwargs):
+        f=real(dir=tmp_path,**kwargs);paths.append(f.name);return f
+    monkeypatch.setattr(module.tempfile,'NamedTemporaryFile',tempfile)
+    whisper.load_model.return_value.transcribe.side_effect=RuntimeError('model failed')
+    with pytest.raises(RuntimeError):module.transcribe(_make_silence_wav())
+    from pathlib import Path
+    assert paths and all(not Path(p).exists() for p in paths)
+    class FailedWrite:
+        def __init__(self):self.file=real(dir=tmp_path,suffix='.wav',delete=False);self.name=self.file.name;paths.append(self.name)
+        def __enter__(self):return self
+        def __exit__(self,*args):self.file.close()
+        def write(self,data):raise OSError('disk write failed')
+    monkeypatch.setattr(module.tempfile,'NamedTemporaryFile',lambda **kwargs:FailedWrite())
+    with pytest.raises(OSError):module.transcribe(_make_silence_wav())
+    assert all(not Path(p).exists() for p in paths)
+
+
+def test_genuine_audio_decode_error_remains_permanent(asr_module):
+    module,whisper=asr_module
+    whisper.load_model.return_value.transcribe.side_effect=RuntimeError('Failed to load audio: PRIVATE')
+    with pytest.raises(ValueError,match='Invalid audio data'):module.transcribe(_make_silence_wav())
+    whisper.load_model.return_value.transcribe.assert_called_once()

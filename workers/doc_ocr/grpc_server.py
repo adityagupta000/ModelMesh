@@ -3,41 +3,51 @@ import json
 import time
 import logging
 import os
+import threading
 from concurrent import futures
 import inference_pb2
 import inference_pb2_grpc
 from inference import extract_text
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "10485760"))
+MAX_UPLOAD_BYTES = int(os.getenv('MAX_UPLOAD_BYTES', '10485760'))
 MAX_MSG = MAX_UPLOAD_BYTES + 1048576
-GRPC_MAX_WORKERS = int(os.getenv("GRPC_MAX_WORKERS", "10"))
+MAX_STREAM_CHUNKS = int(os.getenv('MAX_STREAM_CHUNKS', '64'))
+GRPC_MAX_WORKERS = int(os.getenv('GRPC_MAX_WORKERS', '10'))
+_model_slot = threading.Lock()
+
+
+def _infer(payload, context):
+    if not payload:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Invalid input data')
+    if len(payload) > MAX_UPLOAD_BYTES:
+        context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'File too large')
+    # Waiting handlers must honor cancellation/deadline before model execution.
+    while not _model_slot.acquire(timeout=0.05):
+        if not context.is_active():
+            context.abort(grpc.StatusCode.CANCELLED, 'Request cancelled')
+    try:
+        if not context.is_active():
+            context.abort(grpc.StatusCode.CANCELLED, 'Request cancelled')
+        try:
+            return extract_text(payload)
+        except ValueError:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Invalid input data')
+        except Exception:
+            logger.warning('Inference failed')
+            context.abort(grpc.StatusCode.INTERNAL, 'Inference failed')
+    finally:
+        _model_slot.release()
 
 
 class InferenceWorkerServicer(inference_pb2_grpc.InferenceWorkerServicer):
     def Predict(self, request, context):
-        """Unary RPC for single inference request."""
         start = time.perf_counter()
-
-        try:
-            logger.info(f"gRPC Predict called for model: {request.model_name}")
-
-            # Run inference
-            result = extract_text(request.payload)
-
-            latency_ms = (time.perf_counter() - start) * 1000
-
-            return inference_pb2.InferenceResponse(
-                result_json=json.dumps(result),
-                latency_ms=latency_ms
-            )
-        except Exception as e:
-            logger.error(f"Prediction failed: {e}")
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
-            return inference_pb2.InferenceResponse()
-
+        result = _infer(request.payload, context)
+        return inference_pb2.InferenceResponse(
+            result_json=json.dumps(result),
+            latency_ms=(time.perf_counter() - start) * 1000,
+        )
 
 def serve(port=50051):
     """Start the gRPC server."""

@@ -254,7 +254,7 @@ try:
         for model in ('asr','doc-ocr'):
             output = io.StringIO()
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                status = asyncio.run(asyncio.wait_for(websocket_client.test_streaming(key, model, str(fixtures[model])), 120))
+                status = asyncio.run(asyncio.wait_for(websocket_client.test_streaming(api_key=key, model_name=model, audio_file=str(fixtures[model])), 120))
             require(status == 0 and 'FINAL_RESULT=yes' in output.getvalue().splitlines(), 'WebSocket final result missing')
             passed('ws-' + model)
         rate_key = issue(2)

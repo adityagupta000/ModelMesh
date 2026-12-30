@@ -66,9 +66,10 @@
 <body>
     <h1>ModelMesh WebSocket Test Client</h1>
 
+    <div class="form-group"><label for="base">Gateway URL:</label><input id="base" value="http://localhost:8000"></div>
     <div class="form-group">
         <label for="apiKey">API Key:</label>
-        <input type="text" id="apiKey" placeholder="Enter your API key">
+        <input type="password" id="apiKey" placeholder="Enter your API key">
     </div>
 
     <div class="form-group">
@@ -125,66 +126,83 @@
             connectBtn.disabled = true;
 
             const file = fileInput.files[0];
-            const uri = `ws://localhost:8000/v1/ws/infer/${modelName}?api_key=${apiKey}&version=v1`;
-
-            log(`Connecting to ${uri}...`, 'status');
+            let base;
+            try { base = new URL(document.getElementById('base').value); }
+            catch { log('Invalid gateway origin', 'error'); connectBtn.disabled = false; return; }
+            if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password) {
+                log('Invalid gateway origin', 'error'); connectBtn.disabled = false; return;
+            }
+            base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+            base.pathname = `/v1/ws/infer/${encodeURIComponent(modelName)}`;
+            base.search = '?version=v1'; base.hash = '';
+            const uri = base.toString();
+            let uploaded = false, final = false;
+            let timer = setTimeout(() => { log('Ready timeout', 'error'); ws.close(); }, 10000);
+            log('Connecting to inference socket...', 'status');
 
             try {
                 ws = new WebSocket(uri);
 
                 ws.onopen = async () => {
-                    log('Connected!', 'status');
+                    ws.send(JSON.stringify({api_key: apiKey}));
                 };
 
                 ws.onmessage = (event) => {
-                    const data = JSON.parse(event.data);
+                    let data;
+                    try { data = JSON.parse(event.data); } catch { log('Invalid response', 'error'); ws.close(); return; }
 
+                    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                        log('Invalid response', 'error'); ws.close(); return;
+                    }
                     if (data.error) {
                         log(`ERROR: ${data.error}`, 'error');
                         ws.close();
                         return;
                     }
 
-                    if (data.status === 'ready') {
+                    if (data.status === 'ready' && !uploaded) {
+                        uploaded = true; clearTimeout(timer);
+                        timer = setTimeout(() => { log('Result timeout', 'error'); ws.close(); }, 70000);
+                        if (!file.size || file.size > 10485760) { log('Invalid file size', 'error'); ws.close(); return; }
                         log(`Ready: ${data.model} (${data.protocol})`, 'status');
                         log(`Sending file (${file.size} bytes)...`, 'status');
 
                         // Read and send file
                         const reader = new FileReader();
                         reader.onload = (e) => {
-                            ws.send(e.target.result);
+                            if (ws.readyState === WebSocket.OPEN) ws.send(e.target.result);
                             log('File sent, waiting for results...', 'status');
                         };
+                        reader.onerror = () => { log('File read failed', 'error'); ws.close(); };
                         reader.readAsArrayBuffer(file);
                         return;
                     }
 
-                    if (data.partial !== undefined) {
-                        log(`[Partial] ${data.partial}`, 'partial');
-                        if (data.is_final) {
-                            log('[Final result received]', 'final');
-                            ws.close();
-                        }
-                    } else if (data.result) {
-                        log(`[Result] ${JSON.stringify(data.result, null, 2)}`, 'final');
-                        if (data.is_final) {
-                            ws.close();
-                        }
+                    if (!uploaded || data.is_final !== true ||
+                        !(typeof data.partial === 'string' ||
+                          (data.result && typeof data.result === 'object' && !Array.isArray(data.result)))) {
+                        log('ERROR: invalid final response', 'error'); ws.close(); return;
                     }
+                    final = true; clearTimeout(timer);
+                    log(`[Result] ${JSON.stringify(data)}`, 'final');
+                    ws.close();
+
                 };
 
                 ws.onerror = (error) => {
-                    log(`WebSocket error: ${error}`, 'error');
+                    log('WebSocket failed', 'error');
                     connectBtn.disabled = false;
                 };
 
                 ws.onclose = () => {
-                    log('Connection closed', 'status');
+                    clearTimeout(timer);
+                    log(final ? 'FINAL_RESULT=yes' : 'ERROR: missing final result', final ? 'final' : 'error');
                     connectBtn.disabled = false;
                 };
 
             } catch (error) {
-                log(`Failed to connect: ${error}`, 'error');
+                clearTimeout(timer);
+                log('Failed to connect', 'error');
                 connectBtn.disabled = false;
             }
         }

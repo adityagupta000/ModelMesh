@@ -2,90 +2,69 @@ import grpc
 import json
 import time
 import logging
-import io
 import os
+import threading
 from concurrent import futures
 import inference_pb2
 import inference_pb2_grpc
 from inference import transcribe, _load_model
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "10485760"))
+MAX_UPLOAD_BYTES = int(os.getenv('MAX_UPLOAD_BYTES', '10485760'))
 MAX_MSG = MAX_UPLOAD_BYTES + 1048576
-GRPC_MAX_WORKERS = int(os.getenv("GRPC_MAX_WORKERS", "10"))
+MAX_STREAM_CHUNKS = int(os.getenv('MAX_STREAM_CHUNKS', '64'))
+GRPC_MAX_WORKERS = int(os.getenv('GRPC_MAX_WORKERS', '10'))
+_model_slot = threading.Lock()
+
+
+def _infer(payload, context):
+    if not payload:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Invalid input data')
+    if len(payload) > MAX_UPLOAD_BYTES:
+        context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'File too large')
+    # Waiting handlers must honor cancellation/deadline before model execution.
+    while not _model_slot.acquire(timeout=0.05):
+        if not context.is_active():
+            context.abort(grpc.StatusCode.CANCELLED, 'Request cancelled')
+    try:
+        if not context.is_active():
+            context.abort(grpc.StatusCode.CANCELLED, 'Request cancelled')
+        try:
+            return transcribe(payload)
+        except ValueError:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Invalid input data')
+        except Exception:
+            logger.warning('Inference failed')
+            context.abort(grpc.StatusCode.INTERNAL, 'Inference failed')
+    finally:
+        _model_slot.release()
 
 
 class InferenceWorkerServicer(inference_pb2_grpc.InferenceWorkerServicer):
     def Predict(self, request, context):
-        """Unary RPC for single inference request."""
         start = time.perf_counter()
-
-        try:
-            logger.info(f"gRPC Predict called for model: {request.model_name}")
-
-            # Run inference
-            result = transcribe(request.payload)
-
-            latency_ms = (time.perf_counter() - start) * 1000
-
-            return inference_pb2.InferenceResponse(
-                result_json=json.dumps(result),
-                latency_ms=latency_ms
-            )
-        except Exception as e:
-            logger.error(f"Prediction failed: {e}")
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
-            return inference_pb2.InferenceResponse()
+        result = _infer(request.payload, context)
+        return inference_pb2.InferenceResponse(
+            result_json=json.dumps(result),
+            latency_ms=(time.perf_counter() - start) * 1000,
+        )
 
     def PredictStream(self, request_iterator, context):
-        """
-        Bidirectional streaming RPC for progressive ASR inference.
-
-        Receives audio chunks, processes them incrementally, and yields
-        partial transcription results as they become available.
-        """
-        logger.info("gRPC PredictStream called - bidirectional streaming")
-
-        try:
-            # Collect chunks
-            chunks = []
-            for chunk_msg in request_iterator:
-                logger.debug(f"Received chunk {chunk_msg.sequence}, size: {len(chunk_msg.chunk)}")
-                chunks.append((chunk_msg.sequence, chunk_msg.chunk, chunk_msg.is_final))
-
-                # Process chunk immediately for streaming
-                if len(chunk_msg.chunk) > 0:
-                    try:
-                        # Transcribe this chunk
-                        result = transcribe(chunk_msg.chunk)
-
-                        # Yield partial result
-                        yield inference_pb2.InferenceResult(
-                            partial_text=result.get("text", ""),
-                            is_final=chunk_msg.is_final,
-                            confidence=result.get("confidence", 0.0)
-                        )
-
-                        logger.info(f"Streamed partial result for chunk {chunk_msg.sequence}")
-
-                        # If final chunk, we're done
-                        if chunk_msg.is_final:
-                            break
-
-                    except Exception as e:
-                        logger.error(f"Failed to process chunk {chunk_msg.sequence}: {e}")
-                        yield inference_pb2.InferenceResult(
-                            partial_text=f"[Error: {str(e)}]",
-                            is_final=chunk_msg.is_final,
-                            confidence=0.0
-                        )
-
-        except Exception as e:
-            logger.error(f"Stream processing failed: {e}")
-            context.set_code(grpc.StatusCode.INTERNAL)
-            context.set_details(str(e))
+        """Independent complete audio files per chunk, not incremental audio."""
+        total = 0
+        count = 0
+        for message in request_iterator:
+            count += 1
+            total += len(message.chunk)
+            if total > MAX_UPLOAD_BYTES or count > MAX_STREAM_CHUNKS:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, 'Stream limit exceeded')
+            result = _infer(message.chunk, context)
+            yield inference_pb2.InferenceResult(
+                partial_text=result['text'], is_final=message.is_final, confidence=0.0,
+            )
+            if message.is_final:
+                return
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Missing final input')
 
 
 def serve(port=50051):
