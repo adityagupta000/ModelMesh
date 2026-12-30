@@ -18,6 +18,15 @@ from queue_store import QueueConfig, UnknownOutcome, DEADLINES, PAYLOAD_BYTES
 pytestmark = pytest.mark.asyncio(scope="session")
 
 
+async def test_keyed_replay_requires_authentication(client, regular_key):
+    first = await client.post('/v1/infer/doc-ocr', headers={**auth_header(regular_key), 'Idempotency-Key': 'auth-check'},
+                              files={'file': ('x', b'payload')})
+    assert first.status_code == 200
+    missing = await client.post('/v1/infer/doc-ocr', headers={'Idempotency-Key': 'auth-check'},
+                                files={'file': ('x', b'payload')})
+    assert missing.status_code == 401
+
+
 class _StubResponse:
     def raise_for_status(self):
         return None
