@@ -28,6 +28,7 @@ from auth import (
 )
 from rate_limit import check_rate_limit, check_auth_limit, positive_policy
 import registry
+from versioning import select_stable_and_canary, AmbiguousVersions, version_number
 from job_queue import enqueue_job, enqueue_idempotent, replay_job, request_identity, get_job_status as _get_job_status
 from grpc_client import call_worker_grpc
 from upload_limits import UploadBodyLimit
@@ -223,21 +224,22 @@ async def get_model_with_canary(db, model_name: str):
     """
     versions = await registry.list_versions(db, model_name)
     if not versions:
-        model = await registry.get_model(db, model_name)
-        if model is not None:
+        if await registry.model_exists(db, model_name):
             raise HTTPException(503, "Model is currently disabled")
         return None
     if len(versions) == 1:
         return versions[0]
-    canary = max(versions, key=_vnum)
-    stable = min(versions, key=_vnum)
+    try:
+        stable, canary = select_stable_and_canary(versions)
+    except AmbiguousVersions:
+        logger.warning('Registry versions require remediation for model %s', model_name)
+        raise HTTPException(503, 'Model versions require operator remediation') from None
     roll = random.randint(1, 100)
     return canary if roll <= canary.canary_percent else stable
 
 
 def _vnum(model) -> int:
-    found = re.search(r"\d+", model.version)
-    return int(found.group()) if found else 0
+    return version_number(model.version)
 
 
 # ── auth endpoints ────────────────────────────────────────────────────────────
@@ -324,10 +326,10 @@ async def infer(
     try:
         if version is None:
             # No version pinned by the caller — apply registry-driven canary routing.
-            model = await get_model_with_canary(database, model_name)
+            model = await _registry_db(get_model_with_canary(database, model_name))
         else:
             # Explicit pins bypass canary selection.
-            model = await registry.get_model(database, model_name, version)
+            model = await _registry_db(registry.get_model(database, model_name, version))
 
         if not model:
             raise HTTPException(404, "Unknown model")
@@ -379,15 +381,24 @@ def _public_model_dict(model):
     }
 
 
+async def _registry_db(operation):
+    try:
+        return await operation
+    except (PostgresError, OSError):
+        raise HTTPException(503, 'Registry service unavailable') from None
+    except ValueError:
+        raise HTTPException(422, 'Invalid combined model configuration') from None
+
+
 @app.get("/v1/models", tags=["registry"])
 async def list_models_endpoint():
-    models = await registry.list_models(database)
+    models = await _registry_db(registry.list_models(database))
     return [_public_model_dict(model) for model in models]
 
 
 @app.get("/v1/models/{name}", tags=["registry"])
 async def get_model_endpoint(name: str, version: str = "v1"):
-    model = await registry.get_model(database, name, version)
+    model = await _registry_db(registry.get_model(database, name, version))
     if not model:
         raise HTTPException(404, "Unknown model")
     return _public_model_dict(model)
@@ -399,32 +410,29 @@ async def register_model_endpoint(
 ):
     try:
         model_id = await registry.register_model(database, **payload.model_dump())
-    except Exception as exc:
-        if "unique" in str(exc).lower():
-            raise HTTPException(409, f"Model {payload.name}:{payload.version} already registered")
-        raise
+    except registry.RegistryConflict:
+        raise HTTPException(409, 'Model version already registered') from None
+    except (PostgresError, OSError):
+        raise HTTPException(503, 'Registry service unavailable') from None
     return {"id": model_id, "status": "registered"}
 
 
 @app.patch("/v1/models/{model_id}", tags=["registry"])
 async def update_model_endpoint(
-    model_id: str, payload: ModelUpdate, key: ApiKeyRecord = Depends(verify_admin_key)
+    model_id: UUID, payload: ModelUpdate, key: ApiKeyRecord = Depends(verify_admin_key)
 ):
-    model = await registry.get_model_by_id(database, model_id)
-    if not model:
+    updated = await _registry_db(registry.update_model(database, str(model_id), **payload.model_dump(exclude_unset=True)))
+    if not updated:
         raise HTTPException(404, "Model not found")
-    await registry.update_model(database, model_id, **payload.model_dump(exclude_unset=True))
     return {"status": "updated"}
 
 
 @app.delete("/v1/models/{model_id}", tags=["registry"])
 async def disable_model_endpoint(
-    model_id: str, key: ApiKeyRecord = Depends(verify_admin_key)
+    model_id: UUID, key: ApiKeyRecord = Depends(verify_admin_key)
 ):
-    model = await registry.get_model_by_id(database, model_id)
-    if not model:
+    if not await _registry_db(registry.disable_model(database, str(model_id))):
         raise HTTPException(404, "Model not found")
-    await registry.disable_model(database, model_id)
     return {"status": "disabled"}
 
 
