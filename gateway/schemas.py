@@ -1,10 +1,19 @@
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from datetime import datetime
+from uuid import UUID
 from typing import Literal, Optional
 
 
 class UserCreate(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8)
+
+    @field_validator('password')
+    @classmethod
+    def password_bytes(cls, value):
+        if len(value.encode('utf-8')) > 72:
+            raise ValueError('Password must not exceed 72 UTF-8 bytes')
+        return value
 
 
 class LoginRequest(BaseModel):
@@ -24,6 +33,13 @@ class ApiKeyCreate(BaseModel):
 class ApiKeyResponse(BaseModel):
     key: str
     rate_limit_per_min: int
+
+
+class ApiKeyListItem(BaseModel):
+    id: UUID
+    created_at: datetime | None
+    rate_limit_per_min: int
+    revoked: bool
 
 
 class ModelRegistration(BaseModel):
