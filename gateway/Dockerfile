@@ -16,5 +16,6 @@ RUN python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out
 
 COPY --chown=modelmesh:modelmesh gateway/ .
 COPY --chown=modelmesh:modelmesh queue_store.py /app/queue_store.py
+COPY --chown=modelmesh:modelmesh upload_limits.py /app/upload_limits.py
 USER modelmesh
 CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port 8000 --ws-max-size ${MAX_UPLOAD_BYTES:-10485760}"]
