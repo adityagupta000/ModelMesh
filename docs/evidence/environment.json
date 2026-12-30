@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "measurement_utc_start": "2026-12-30T12:46:24.079742+00:00",
+  "timestamp_zone": "UTC",
+  "source": {
+    "base_origin_dev_sha": "47cfed4c9f7e377451c99dbc14eeacdab30efa2a",
+    "recorded_head": "47cfed4c9f7e377451c99dbc14eeacdab30efa2a",
+    "recorded_uncommitted_status": [
+      "M load-test.yml",
+      " M scripts/smoke_test.sh",
+      " M scripts/verify_backlog.py",
+      " M ws_latency_compare.py",
+      "?? scripts/benchmark_inference.py",
+      "?? scripts/make_fixtures.py",
+      "?? tests/test_benchmark.py"
+    ],
+    "recording_harness_sha256": {
+      "scripts/benchmark_inference.py": "2ea58c51df4f883b9f0a9d37dac6537183020c56c653eb11f56c9e3fa8713f8b",
+      "scripts/make_fixtures.py": "5d3655151997d31a4c383589e3f51521167f877a6f8e7e654b5bbaf8437a4eb1"
+    },
+    "final_harness_sha256": {
+      "scripts/make_fixtures.py": "80ca788fcc60814f837529192ae3b9bdf1465f2d2f9ae0c7013d29ab15ed66ae",
+      "scripts/benchmark_inference.py": "fc455a8d984a1489c918fabdebb690db32822d1324e976781e1fcd491fa029b9",
+      "scripts/smoke_test.sh": "2526266ab496c78de80fea2d24716bc0ae76e79d73dc1a1b09b561792a8a8a27",
+      "scripts/verify_backlog.py": "8ef56b1ea8fc5887cd58077f864d5fe8e339edd23e38401e864686167ea456d9",
+      "ws_latency_compare.py": "818be01ac130c8a08347096e0b505a899bf5ea4bd484a9a1e70e1cd92205242f",
+      "load-test.yml": "a85c9dcef3c49ea2a071476fe51dd5cbb5279482af96e3bcc095aac84f2ea67a",
+      "tests/test_benchmark.py": "136f0092a31ecbeb257d9ae5f843bb69e4f6b2027f27ee0eeb428546f1e816a9"
+    },
+    "hash_representation": "SHA256 of actual worktree bytes, including CRLF where present; Git clean-filter bytes may differ",
+    "post_recording_changes": {
+      "benchmark_inference": "summarizer now uses sorted math.fsum for deterministic wall pooling; recorder additionally refuses a terminal first observed at/after cutoff; all published observations were well inside cutoff; recording source retained",
+      "make_fixtures": "comment correction only; AST and all regenerated fixture bytes identical"
+    },
+    "final_commit": "not assigned at measurement time; see containing Git revision"
+  },
+  "host": {
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.18 (main, Dec 15 2026, 20:43:22) [MSC v.1944 64 bit (AMD64)]",
+    "cpu_model": "Intel Core i5-1340P",
+    "physical_cores": 12,
+    "logical_cpus": 16,
+    "visible_memory_kib": 16409232,
+    "initial_free_memory_kib": 2532788
+  },
+  "docker": {
+    "engine": "29.10.2",
+    "compose": "5.8.1",
+    "memory_bytes": 8139231232,
+    "logical_cpus": 16,
+    "context": "desktop-linux"
+  },
+  "client_packages": {
+    "httpx": "0.27.0",
+    "Pillow": "10.3.0",
+    "pytest": "8.2.0",
+    "pytest-asyncio": "0.23.6",
+    "websockets": "17.4",
+    "PyYAML": "6.0.5"
+  },
+  "clocks": {
+    "monotonic": {
+      "implementation": "GetTickCount64()",
+      "monotonic": true,
+      "adjustable": false,
+      "resolution": 0.015625
+    },
+    "perf_counter": {
+      "implementation": "QueryPerformanceCounter()",
+      "monotonic": true,
+      "adjustable": false,
+      "resolution": 1e-07
+    }
+  },
+  "runtime": [
+    {
+      "python": "3.11.18 (main, Dec 19 2026, 03:02:06) [GCC 14.2.0]",
+      "uid": 10001,
+      "packages": {
+        "fastapi": "0.111.0",
+        "httpx": "0.27.0",
+        "redis": "5.0.4",
+        "asyncpg": "0.29.0",
+        "grpcio": "1.62.0",
+        "protobuf": "4.25.9"
+      },
+      "weights": {},
+      "file_sha256": {
+        "main.py": "6eaaed58cbb2761f2ad79bd21290338a2bb0e6707a20ec941dc89e1722d3b826",
+        "queue_store.py": "cb5c41a6316ae638797a43776fdaccf05a39ddec35fa60a354d058689ce56847",
+        "upload_limits.py": "c8cfa1b20de93c1619e7d0b3dcf07ddc77f2477f4fd39776c330c83c16106ee3",
+        "inference_pb2.py": "80ee6e841bb261adfddd635043dedb6cc54537098b85fdeb69ab4b133bfd3d54",
+        "inference_pb2_grpc.py": "5c51aef0d2a74b6e457d54ffe847e2039a037143ad800e1ebf7249d3947ae03b",
+        "inference_pb2.pyi": "b722a8f0c98736dd0e7d9c6a2f609da7723500644ad7e2b30563aace2ba1f113"
+      },
+      "cgroup_memory_max": "max",
+      "cgroup_swap_max": "max",
+      "service": "gateway",
+      "image_id": "sha256:17697972e93e29b18941e1eb54ad0ca242f4727a52ae35f562bbccd70be7d0fb",
+      "effective_configuration": {
+        "MAX_UPLOAD_BYTES": "10485760",
+        "MAX_ACTIVE_JOBS": "10000",
+        "PAYLOAD_TTL_SECONDS": "3600",
+        "QUEUE_MEMORY_BUDGET_BYTES": "",
+        "MAX_ACTIVE_KEYS_PER_USER": "5",
+        "USER_INFER_RPM": "1000",
+        "REGISTER_RPM": "10",
+        "LOGIN_RPM": "30",
+        "MAX_STREAM_CHUNKS": "64"
+      },
+      "cpu_quota": 0,
+      "cpu_period": 0,
+      "nano_cpus": 0,
+      "selected_source_hashes_match": true
+    },
+    {
+      "python": "3.11.18 (main, Dec 19 2026, 03:02:06) [GCC 14.2.0]",
+      "uid": 10001,
+      "packages": {
+        "fastapi": "0.115.0",
+        "redis": "5.0.4",
+        "grpcio": "1.62.0",
+        "protobuf": "4.25.9",
+        "torch": "2.16.0+cpu",
+        "torchvision": "0.29.2+cpu",
+        "easyocr": "1.7.2",
+        "Pillow": "13.0.0",
+        "numpy": "1.26.4",
+        "opencv-python-headless": "4.10.0.84"
+      },
+      "weights": {
+        "english_g2.pth": {
+          "bytes": 15143997,
+          "sha256": "e2272681d9d67a04e2dff396b6e95077bc19001f8f6d3593c307b9852e1c29e8"
+        },
+        "craft_mlt_25k.pth": {
+          "bytes": 83152330,
+          "sha256": "4a5efbfb48b4081100544e75e1e2b57f8de3d84f213004b14b85fd4b3748db17"
+        }
+      },
+      "file_sha256": {
+        "main.py": "b217c67e9f233c735a5b832cf42985ed42cdcd54f8d586f081ed2931bf2b6f3a",
+        "consumer.py": "5b9a5a7bcc81f3c0a4567bba62000897502aac96011a86de0d8d18ca49f909b6",
+        "inference.py": "c2afb533377b471d637c91a37a2f197018abd9a8e53cb89394b6156f618a76b6",
+        "queue_store.py": "cb5c41a6316ae638797a43776fdaccf05a39ddec35fa60a354d058689ce56847",
+        "upload_limits.py": "c8cfa1b20de93c1619e7d0b3dcf07ddc77f2477f4fd39776c330c83c16106ee3",
+        "inference_pb2.py": "80ee6e841bb261adfddd635043dedb6cc54537098b85fdeb69ab4b133bfd3d54",
+        "inference_pb2_grpc.py": "5c51aef0d2a74b6e457d54ffe847e2039a037143ad800e1ebf7249d3947ae03b",
+        "inference_pb2.pyi": "b722a8f0c98736dd0e7d9c6a2f609da7723500644ad7e2b30563aace2ba1f113"
+      },
+      "cgroup_memory_max": "max",
+      "cgroup_swap_max": "max",
+      "service": "doc-ocr-worker",
+      "image_id": "sha256:da468ba76198a2fc15a82ae13a767b776410cc1d7855f210175f65de7b75f679",
+      "effective_configuration": {
+        "MAX_UPLOAD_BYTES": "10485760",
+        "MAX_IMAGE_PIXELS": "16000000",
+        "RECLAIM_IDLE_MS": "300000",
+        "GRPC_MAX_WORKERS": "10"
+      },
+      "cpu_quota": 0,
+      "cpu_period": 0,
+      "nano_cpus": 0,
+      "selected_source_hashes_match": true
+    },
+    {
+      "python": "3.11.18 (main, Dec 19 2026, 03:02:06) [GCC 14.2.0]",
+      "uid": 10001,
+      "packages": {
+        "fastapi": "0.115.0",
+        "redis": "5.0.4",
+        "grpcio": "1.62.0",
+        "protobuf": "4.25.9",
+        "torch": "2.16.0+cpu",
+        "openai-whisper": "20240930",
+        "numpy": "2.4.6"
+      },
+      "weights": {
+        "tiny.pt": {
+          "bytes": 75572083,
+          "sha256": "65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9"
+        }
+      },
+      "file_sha256": {
+        "main.py": "45874d5a93f4de84848eb22dc423c63680a99b0ddf88cd8210930b7654e4ae99",
+        "consumer.py": "669cb590b476bcfe3b7314650ab0b066c3a976f2e2a06400db1a50092aecfd33",
+        "inference.py": "3d6e33e52696a079eab251ccbed41ff5d38ea875a047748dac0d160e44f43128",
+        "queue_store.py": "cb5c41a6316ae638797a43776fdaccf05a39ddec35fa60a354d058689ce56847",
+        "upload_limits.py": "c8cfa1b20de93c1619e7d0b3dcf07ddc77f2477f4fd39776c330c83c16106ee3",
+        "inference_pb2.py": "80ee6e841bb261adfddd635043dedb6cc54537098b85fdeb69ab4b133bfd3d54",
+        "inference_pb2_grpc.py": "5c51aef0d2a74b6e457d54ffe847e2039a037143ad800e1ebf7249d3947ae03b",
+        "inference_pb2.pyi": "b722a8f0c98736dd0e7d9c6a2f609da7723500644ad7e2b30563aace2ba1f113"
+      },
+      "cgroup_memory_max": "max",
+      "cgroup_swap_max": "max",
+      "service": "asr-worker",
+      "image_id": "sha256:06697006bde3285860d2fa46e009f7fc9b6ce1bfc6a366f9d959e2cd2e57d7e7",
+      "effective_configuration": {
+        "MAX_UPLOAD_BYTES": "10485760",
+        "MAX_AUDIO_SECONDS": "300",
+        "WHISPER_MODEL": "tiny",
+        "RECLAIM_IDLE_MS": "300000",
+        "MAX_STREAM_CHUNKS": "64",
+        "GRPC_MAX_WORKERS": "10"
+      },
+      "cpu_quota": 0,
+      "cpu_period": 0,
+      "nano_cpus": 0,
+      "selected_source_hashes_match": true
+    }
+  ],
+  "fixtures": {
+    "generator": "scripts/make_fixtures.py",
+    "pillow": "10.3.0",
+    "generator_sha256": "5d3655151997d31a4c383589e3f51521167f877a6f8e7e654b5bbaf8437a4eb1",
+    "fixtures": {
+      "page_document.png": {
+        "bytes": 51934,
+        "sha256": "8b0136e421cec5a70fdc057f1e3137fedac0d1a4db56f41408f6c76ddcfcf95b",
+        "format": "PNG",
+        "dimensions": [
+          1240,
+          1754
+        ],
+        "expected": "HELLO"
+      },
+      "sample_audio.wav": {
+        "bytes": 64044,
+        "sha256": "20eaebffe1816e0ffa6f7f854f5ef4ea80d5349faaf0ce1fec1b713e7fde58fa",
+        "format": "PCM WAV",
+        "sample_rate_hz": 16000,
+        "channels": 1,
+        "sample_width_bytes": 2,
+        "duration_seconds": 2,
+        "expected": "silence; empty transcript; no accuracy claim"
+      },
+      "sample_document.jpg": {
+        "bytes": 5207,
+        "sha256": "36633eda2f968fd0eb5a01ba7c435a7c8fc4131646f89534e8e3fd74ed367766",
+        "format": "JPEG",
+        "dimensions": [
+          900,
+          200
+        ],
+        "expected": "HELLO"
+      }
+    }
+  },
+  "workload": {
+    "before_execution_utc_seconds": 1798634781.6090927,
+    "count_per_measured_run": 6,
+    "client_concurrency": 3,
+    "arrival": "closed-loop; slot resubmits after first terminal observation",
+    "warmup_per_arm": 6,
+    "warmup_concurrency": 3,
+    "repetitions": 3,
+    "order": "1 then3 repeated3times forOCR,thenASR",
+    "deadline_seconds": 120,
+    "poll_interval_seconds": 0.1,
+    "memory_limit_per_container_bytes": 2147483648,
+    "memory_swap_limit_bytes": 3221225472,
+    "allocation_reason": "singleOCRkernelpeak1137618944bytes;2GiBleaves1010MiBceilingheadroom;normalservicealsohasidleHTTP/gRPCsiblings;otherworker/test/clusterstopped",
+    "sampled_peak_not_guarantee": true
+  },
+  "models": {
+    "doc-ocr": {
+      "version": "v1",
+      "device": "CPU",
+      "expected": "HELLO present"
+    },
+    "asr": {
+      "version": "v1",
+      "device": "CPU",
+      "whisper_model": "tiny",
+      "expected": "empty transcript for silence"
+    }
+  },
+  "queue": {
+    "redis_version": "7.4.12",
+    "persistence": "AOF appendfsync everysec",
+    "maxmemory_bytes": 536870912,
+    "eviction": "noeviction",
+    "max_active_jobs": 10000,
+    "payload_ttl_seconds": 3600,
+    "poll_seconds": 0.1,
+    "comparison_fixed_deadline_seconds": 120,
+    "key_rpm": 1000,
+    "account_rpm": 1000,
+    "credential_rotation": false
+  },
+  "isolation": {
+    "smoke_project": "modelmesh-smoke",
+    "tests_project": "modelmesh-tests",
+    "loopback_gateway_port": 18000,
+    "benchmark_extra_process_command": [
+      "python",
+      "consumer.py"
+    ],
+    "extra_http_grpc_ports": false,
+    "cpu_limit": "none per benchmark container; shared Docker VM16logical CPUs",
+    "comparison_per_container_memory_bytes": 2147483648,
+    "comparison_per_container_memory_plus_swap_bytes": 3221225472,
+    "other_worker_tests_and_cluster_stopped_during_comparison": true,
+    "normal_service_difference": "normal service also has idle HTTP/gRPC siblings; extras consumer only",
+    "app_images_rebuilt": false,
+    "model_weights_downloaded": false,
+    "retained_assets_deleted": false,
+    "normal_worker_memory_restoration": "effective memory.max=max and memory.swap.max=max; Docker inspect uses Linux PAGE_COUNTER_MAX sentinel9223372036854771712 instead of original zero; same retained container IDs"
+  },
+  "reproduction": {
+    "fixtures": "python scripts/make_fixtures.py --output <NEW-private-directory>; Pillow10.3.0 for published bytes",
+    "rows": "python scripts/benchmark_inference.py record --model doc-ocr --fixture <fixture> --run <unique-label> --output <new.jsonl> --count 6 --concurrency 3 --deadline-seconds 120 --poll-interval 0.1 --consumers 1",
+    "summary": "python scripts/benchmark_inference.py summarize --requests docs/evidence/requests.jsonl --output <NEW-summary.json>; compare with summary.json submission_measurements",
+    "consumer_setup": "caller verifies isolated services, same prebuilt image, warmup6realjobs, recent current consumer and PEL participation; --consumers only records verified metadata",
+    "private_credentials": "MODEL_MESH_BENCH_KEY for recorder; MODEL_MESH_BENCH_KEY for socket tool; private CSV for Artillery"
+  },
+  "limits": [
+    "No raw payloads, generated outputs, original job IDs, credentials, consumer names or private hosts published.",
+    "Fixtures generated by Pillow version above; different Pillow builds may produce different encoded bytes.",
+    "No model-start event in client clock domain; observed processing offset is polling estimate."
+  ]
+}

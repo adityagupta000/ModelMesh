@@ -1,10 +1,133 @@
 # Testing
 
-What the test suite covers, what it does not, what was reproduced for this documentation, and how to use the smoke, load and latency scripts.
+Current commands and evidence, followed by explicitly historical review records.
 
-## Verification record
+## Current Phase 11 procedure
 
-Reproduced during this review (Ubuntu 24.04, Python 3.12.3, **Postgres 16** and **Redis 7.0.15** installed locally, the pinned `tests/requirements.txt` installed in a fresh virtual environment, schema built from `db/init.sql` plus both migrations, `TEST_DATABASE_URL` pointing at a scratch database and `TEST_REDIS_URL` at Redis database 1):
+The current local gate collected and passed **472 tests**, with **38 benchmark
+tooling cases** also run separately; no failures, skips or warnings. Tests use
+real PostgreSQL/Redis and substitute model inference. Two complete real-worker
+smokes, interrupted cleanup, authenticated Artillery, isolated WebSocket
+comparisons and the real consumer campaign passed separately. See the
+[current record](local-verification-results.md#phase-11-current-evidence),
+[environment](evidence/environment.json), [raw sample rows](evidence/requests.jsonl)
+and [calculated summary](evidence/summary.json). Counts describe cases, not coverage.
+
+Create fixtures in a **new** private directory; existing directories are refused:
+
+```bash
+python scripts/make_fixtures.py --output "$HOME/modelmesh-p11-fixtures-new"
+```
+
+Pillow 10.3.0 produced the published hashes: a 900×200 HELLO JPEG (5,207 bytes),
+a 1240×1754 page PNG (51,934 bytes), and two seconds of mono 16 kHz 16-bit PCM
+silence (64,044 bytes). Other Pillow versions may encode different bytes. The
+manifest records generator/version/hashes. Silence is not speech accuracy;
+HELLO containment is not an OCR accuracy benchmark.
+
+Verify the separate, loopback-only `modelmesh-smoke` stack and its current images
+before recording. Create a disposable account/key using the normal API; load it
+privately into `MODEL_MESH_BENCH_KEY`. Remove that account/key in your own finally
+cleanup. Neither recorder command creates credentials or deletes queue state.
+
+```bash
+python scripts/benchmark_inference.py record \
+  --base http://127.0.0.1:18000 --model doc-ocr \
+  --fixture "$HOME/modelmesh-p11-fixtures-new/sample_document.jpg" \
+  --run ocr-one-r1 --output "$HOME/ocr-one-r1.jsonl" \
+  --count 6 --concurrency 3 --deadline-seconds 120 --poll-interval 0.1 --consumers 1
+python scripts/benchmark_inference.py summarize \
+  --requests docs/evidence/requests.jsonl --output "$HOME/modelmesh-summary-new.json"
+```
+
+The second command runs independently and reproduces exactly the
+`submission_measurements` member of the published summary. Output files must be
+new. Use `--model asr` with the WAV for ASR. `--consumers` is metadata: it does not
+start or verify workers. Record real warmup jobs separately with `--warmup`.
+Closed-loop slots submit again after observing a terminal outcome; scheduled
+offsets are unavailable because this is not an open-loop arrival schedule.
+
+The recorded comparison used six warmup jobs and six measured jobs with three
+client slots in **both** arms, one then three consumers, repeated three times per
+model. Each process was warmed and current consumer identity/readiness checked.
+The normal service supplies one consumer; two run-owned extras use the **same
+prebuilt image**, command `python consumer.py`, and no published ports or extra
+HTTP/gRPC processes. Reuse those extras across repetitions and remove only those
+owned extras on exit. Do not scale services with fixed host ports. Their 2 GiB
+memory / 3 GiB memory-plus-swap ceiling was chosen after a measured tiny-fixture
+profile, with other workers, test services and the cluster stopped. This is an
+isolated experiment allocation, not deployment sizing. Verify headroom first.
+Retain per-job PEL attribution, current process state and final capacity counters;
+three-consumer labels require participation by all three. Here each processed two
+measured jobs in every three-consumer repetition. The normal service also had idle
+HTTP/gRPC siblings; extras were consumer-only, a topology limitation.
+
+Each sample uses a monotonic origin and UTC correlation. Enqueue time is response
+minus submit; observed end-to-end time is terminal observation minus submit.
+Polling is immediate, then nominally 100 ms, bounded by a fixed deadline. First
+observed processing is a polling estimate, not worker-start time or queue delay.
+Successful throughput is distinct successful jobs divided by measured wall time
+including drain. Unoffered, refused, unknown, failed and unresolved observations
+have separate denominators. Warmups never enter successful measured latency.
+Quantiles sort raw values and linearly interpolate at `(n−1)p`; empty is unavailable
+and one value is explicitly marked. Pooled quantiles are recomputed from rows,
+never averaged. Small samples do not establish robust tail latency or capacity.
+
+For socket comparisons use a disposable **admin** key in the same private
+`MODEL_MESH_BENCH_KEY` variable:
+
+```bash
+python ws_latency_compare.py --base http://127.0.0.1:18000 --model doc-ocr \
+  --fixture "$HOME/modelmesh-p11-fixtures-new/sample_document.jpg" \
+  --count 6 --warmups 1 --output "$HOME/modelmesh-socket-new.json"
+```
+
+The tool checks the smoke gateway, creates two unique scratch v1 rows, alternates
+matching HTTP/gRPC unary attempts, validates ready/final/output, and deletes only
+successfully created rows in finally. Original model routes remain unchanged.
+ASR one-chunk gRPC is a separate series. Connection/ready/total offsets overlap;
+inference timing starts when sending the payload. Total also includes closing the
+socket. Success counts precede latency comparison. Whole-file messages do not
+establish incremental streaming or general gRPC superiority.
+
+Pin **Artillery 2.0.33** (Node 26.15.1 was used). Supply one private **headerless**
+CSV row containing one key with `--payload`; do not place credentials in commands
+or rotate keys. Use real `formData.file.fromFile`, strict capture and response
+assertions. First validate one authenticated upload per model, listing, and an
+intentional bad upload that must return a failing CLI exit. Then use a reviewed
+safe schedule override:
+
+```bash
+artillery run --target http://127.0.0.1:18000 --payload "$HOME/private-key.csv" \
+  --overrides '{"config":{"phases":[{"duration":30,"arrivalRate":1}]}}' \
+  --output "$HOME/modelmesh-artillery-new.json" load-test.yml
+```
+
+This sends submission/listing traffic, not completed inference throughput. The
+committed 75-second 5/20/100 arrivals/s schedule offers 2,250 requests and was
+**not run** for P11: it can exceed one account/key quota depending on mix/window
+and needs a separately isolated, memory-bounded overload protocol. The safe run
+used one key/account at 1,000 requests/minute, stopped if Redis used memory reached
+350 MiB or Linux available memory fell below 512 MiB, and reconciled accepted IDs
+to terminal states. A GET 200 cannot cancel a POST error. Report 401/413/422/429/
+500/503 counts separately. Remove the private CSV/key/account after the run.
+`load-test.yml` still reads root `fixtures/`; select/copy generated fixtures only
+into a new disposable workload location rather than overwriting existing inputs.
+The measured Artillery/smoke root JPEG was 13,308 bytes, different from the
+5,207-byte scaling JPEG; hashes distinguish these datasets in the environment.
+
+
+
+<a id="verification-record"></a>
+
+## Historical export review
+
+Historical review only; the stand-in-proto environment and coverage tables below
+are not the current checkout or P11 execution. The current gate uses the tracked
+proto and real generated modules. Older coverage omissions require reconciliation
+with current tests before reuse.
+
+Reproduced during that review (Ubuntu 24.04, Python 3.12.3, **Postgres 16** and **Redis 7.0.15** installed locally, the pinned `tests/requirements.txt` installed in a fresh virtual environment, schema built from `db/init.sql` plus both migrations, `TEST_DATABASE_URL` pointing at a scratch database and `TEST_REDIS_URL` at Redis database 1):
 
 | Check                                                                                                                                            | Result                                                                                                        |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
@@ -85,7 +208,9 @@ PostgreSQL/Redis service containers, Python 3.11 and the same requirements/schem
 without Compose or model images. It runs on pushes to `dev`/`mm/**` and PRs into
 `dev`; push checks and later PR checks are distinct.
 
-## What the suite covers
+<a id="what-the-suite-covers"></a>
+
+## Historical suite snapshot (141-case checkpoint)
 
 | File                           |   Tests | Focus                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------ | ------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -111,7 +236,9 @@ Counts are the pytest-collected numbers, so parametrized tests count once per ca
 - **Real services where it matters:** registry, auth, rate limiting and the ghost-consumer reclaim use the real Postgres and Redis. Most consumer tests use an `AsyncMock` Redis.
 - Test dependency versions were aligned with the worker images (NumPy 1.26.4, OpenCV headless 4.10.0.84) after an earlier mismatch.
 
-## What is not tested
+<a id="what-is-not-tested"></a>
+
+## Historical coverage limitations
 
 - **No end-to-end test through real workers.** No test sends a file through the gateway, real Redis, a running worker process and back.
 - **The WebSocket path is barely covered.** Only the oversized-payload case is tested, with a stub socket. Authentication, the success path, the gRPC streaming path and the error path (including the internal-URL leak described in [Security](security.md)) have no tests.
@@ -139,12 +266,15 @@ remain substituted; these tests make no inference-performance claim.
 
 ### `scripts/smoke_test.sh`
 
-Runs against a live Compose stack. Checks and requirements are in [Getting started](getting-started.md#smoke-test). Things to know:
-
-- It exits 1 if any check fails; the `bad-upload` check is informational and never fails the run.
-- The admin check uses `docker compose exec`, so it does not work against Kubernetes.
-- `--latency N` runs N **sequential** jobs per model and polls every 2 seconds. The first poll happens immediately, then it sleeps 2 s between polls, so a job that takes a fraction of a second is recorded at about 2 seconds. With N = 5, the 95th percentile is simply the slowest of five.
-- It depends on `fixtures/`, which is not in the repository.
+Use only the guarded `modelmesh-smoke` environment described in
+[Getting started](getting-started.md#smoke-test). All P02 checks and exact-state
+cleanup remain enforced, including bad-upload terminal validation and restoration
+on interruption. `--latency N` runs N sequential jobs per model, immediately polls,
+then waits at most 100 ms between polls until an absolute 180-second job deadline.
+It reports successful raw seconds and linear p50/p95/p99, count, min/max/mean/spread;
+unsuccessful durations are separate and fail the run. Fixture paths remain under
+`fixtures/`; no generated files are committed. The admin check uses the isolated
+Compose gateway and is not a Kubernetes smoke command.
 
 ### Reported smoke and latency results (author-reported, not reproduced)
 
@@ -159,18 +289,19 @@ Do not read the later numbers as a performance improvement: different sample siz
 
 Other reported figures: an invalid image failed in about 92 seconds before the reliability work and about 3 seconds after; a successful OCR job took 2.04 s and an ASR job 4.06 s in the first baseline.
 
-### `load-test.yml` (Artillery)
+### `load-test.yml` and `ws_latency_compare.py`
 
-Phases of 5, 20 and 100 requests per second for 30, 30 and 15 seconds, against OCR, ASR and `GET /v1/models`. Setup is in [Getting started](getting-started.md#load-test). The recorded baseline measured **enqueue latency** for accepted requests only (p50 2 ms, p95 4 ms, p99 29 ms) and noted that about two thirds of the requests in that run were rejected with `401` or `422`; it is not a throughput or success-rate figure.
-
-### `ws_latency_compare.py`
-
-`python ws_latency_compare.py <admin_key> <model> <file> [n]` sends `n` sequential WebSocket requests with the model registered over HTTP and then over gRPC, and prints min, p50, p95, p99, max and mean. Kubernetes only (it writes in-cluster DNS names into the registry), and it **leaves the model registered as gRPC** afterwards. Reported results: [Registry and canary](registry-and-canary.md#switching-a-models-protocol-websocket-path-only).
+Use the current procedure above. The historical root `http-report.json` contains
+2,250 requests: OCR 376 HTTP 401 + 384 HTTP 422; ASR 392 HTTP 401 + 372 HTTP 422;
+listing 726 HTTP 200. **Zero inference requests were accepted.** Its p50 2 ms,
+p95 4 ms and p99 29 ms cannot describe accepted inference or model throughput.
+The artifact is preserved unchanged. Older positional-key socket commands and
+in-place registry mutations are superseded by the private-key scratch-row CLI.
 
 ### `test_ws_client.py` and `test_ws_client.html`
 
 Reference WebSocket clients, described in [API](api.md#websocket-v1wsinfermodel_name).
 
-## History of the suite
+## Original project history (distinct phase numbering)
 
 Full-suite counts reported at the end of each phase: 20 passed and 1 expected failure (Phase 7), 43 (Phase 8), 54 (Phase 9), 64 (Phase 10), 75 (Phase 11), **102** after the review follow-up (reproduced here). The run before any hardening had 20 failing tests and 1 passing, caused by an asyncio loop mismatch, tests assuming a running database backend, and a module-name collision.

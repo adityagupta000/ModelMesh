@@ -2,6 +2,101 @@
 
 This document summarizes the recorded verification campaigns for ModelMesh. It describes tests and observations, not a production-readiness guarantee. The run reports and raw files are the evidence of record; this summary is not a substitute for them.
 
+## Phase 11 current evidence
+
+The corrected CPU campaign ran on December 30, 2026, from base/head
+`47cfed4c9f7e377451c99dbc14eeacdab30efa2a` plus the uncommitted harness. This is
+distinct from the historical campaigns below. Exact input/image/weight hashes,
+packages, resource settings, clocks and recorded dirty state are in
+[environment.json](evidence/environment.json). The recorder's later cutoff guard
+excludes a terminal response first observed at/after the fixed deadline; all
+published successes were well inside their 120-second cutoff. The final summarizer
+also uses deterministic wall-time summation. Source hashes distinguish recording
+and final tooling; no future commit identity was invented for the run.
+
+[requests.jsonl](evidence/requests.jsonl) contains 72 measured scaling rows,
+72 warmups and one separate page stress row.
+[summary.json](evidence/summary.json) includes per-run and pooled distributions,
+counts, reconciliation, consumer participation, resource observations and transport
+attempts. [Testing](testing.md#current-phase-11-procedure) gives reproduction
+commands. Independent CLI regeneration matches `submission_measurements` exactly.
+
+| Real tiny-fixture workload | 1 consumer | 3 consumers | Speedup | Improvement | Efficiency relative to 3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| OCR successful jobs / measured seconds | 18 / 12.407 = 1.451 jobs/s | 18 / 10.594 = 1.699 jobs/s | 1.171× | 17.113% | 39.038% |
+| Silence ASR successful jobs / measured seconds | 18 / 13.547 = 1.329 jobs/s | 18 / 8.797 = 2.046 jobs/s | 1.540× | 53.996% | 51.332% |
+
+These use all three alternating repetitions per arm, six jobs/run, three
+closed-loop client slots, six real warmup jobs/arm, 100 ms nominal polling, and
+120-second cutoff. All 72 measured jobs succeeded; no refusals, unknown
+submissions, poll errors or unresolved accepted IDs occurred. Each of the three
+consumers processed two measured jobs in every three-consumer repetition. All
+active/reserved/payload/pending/live-entry counters reconciled to zero. Retained
+`starts=1` observations showed no repeat reservation; DLQ membership was not
+independently queried for this campaign, and inference calls/final effects were
+not independently instrumented. This does not establish exactly-once execution.
+
+Throughput = distinct successes / summed measured wall seconds including drain;
+speedup = three-consumer / one-consumer rate; improvement = `(speedup−1)×100`;
+efficiency = `speedup/3×100`. JSON retains unrounded inputs/results; this table
+rounds to three decimals. The first OCR three-consumer repetition was slower
+(4.922 s versus 3.485 s) and remains included. These small CPU measurements neither
+establish production capacity nor robust p99, accuracy or linear scaling.
+
+A consumer-only OCR profile measured a 1,137,618,944-byte kernel peak for the tiny
+fixture (seven validated jobs), justifying a separate 2 GiB/container comparison
+ceiling with headroom. This is not production sizing. The separate 1240×1754 page
+request succeeded in 7.062 observed seconds under a 3 GiB ceiling; its kernel
+peak was 3,037,650,944 bytes. Sampling was nominally 50 ms; the page kernel peak
+includes prior initialization. Neither peak is an upper bound. Initial extras
+OOM-killed at 768 MiB; those invalid scaling attempts remain private and are
+excluded. No host-wide Docker/WSL memory change, image rebuild or weight download
+was needed. Normal workers' effective unlimited memory/swap policy was restored.
+
+WebSocket transport used two disposable v1 rows per model, one warmup and six
+measured attempts per matching unary arm. All 24 measured unary attempts passed;
+ASR's separate six measured one-chunk gRPC attempts also passed. All 35 attempts
+including warmups passed and scratch rows were removed. Whole-file messages and
+small samples support no general protocol superiority or incremental-inference
+claim. Raw attempts and all timing boundaries are in the summary.
+
+The corrected Artillery validator failed intentionally on a missing-file 422
+(exit 1), then authenticated CLI preflight and the safe 30-second 1 arrival/s
+schedule passed. The schedule produced 30 HTTP 200 responses: OCR 8, ASR 9,
+listing 13; 401/413/422/429/500/503 counts were zero. All 17 unique accepted jobs
+reconciled to successful terminals. Artillery timings cover submission/listing;
+no per-job end-to-end timestamps were retained for that schedule. Its 0.031-second
+final drain is not inference latency. The default 2,250-arrival schedule was not
+run. The historical root report below has zero accepted inference requests.
+
+The final gate collected/passed **472 tests**; the separate benchmark suite passed
+**38**, with zero failures/skips/warnings. The preceding unchanged baseline passed
+434. Two complete real-worker smokes passed (21.85 and 20.71 s), plus interrupted
+cleanup (14.11 s); their eight sequential latency samples validated both models.
+Earlier new-test loop-scope and zero-clock failures are retained, followed by
+successful corrected gates. Existing tests were not weakened or skipped.
+
+Historical raw artifacts were independently reopened: P04 before accepted 12,000,
+retained 10,024, missing **1,976**; after accepted 10,000 and explicitly refused
+2,000, with exact terminal sets and zero missing/unexpected IDs using stubbed
+inference. P05 healthy-job waiting changed 14.054 to 0.037 s in its controlled
+stub experiment; retry delays, six crash cases and capacity states were checked.
+P06's keyed 20-call experiment changed 20 IDs to one; setup/auth differences
+prevent a general workload reduction claim. P09's eight exhaustive boundary
+cohorts were deterministic routing decisions. P10's four seven-ID persistence
+cases retained exact semantic outcomes; AOF everysec is not zero-loss durability,
+a recovery-time guarantee, host-failure coverage or HA. These remain historical
+source revisions, not P11 performance. A small current backlog-export check
+separately reconciled 3 accepted + 2 refused synthetic jobs.
+
+The retained local cluster's stale private credential paths were repaired using
+its verified existing key. Safe restart preserved node/PVC identities and retained
+Redis keys; real OCR and ASR succeeded. It was gracefully stopped again. Existing
+containers, images, volumes, networks and caches were preserved. Completed
+experiments were stopped to release memory; temporary P11 extras were removed.
+
+## Historical November campaigns
+
 The campaigns were run on November 22–23, 2026, from commit `d6fd970b76ed5e0a747be709e0f62e7a009d31da`. The worktree was dirty during the runs. See the [verification rules](../verification/RULES.md), [environment record](../verification/00_environment.md), and [consolidated evidence review](../verification/EVIDENCE.md) for scope, provenance, and caveats.
 
 > **Evidence availability:** The `verification/` directory is ignored by the current Git configuration. Links to the detailed reports and raw data below resolve in the working copy only. Preserve or distribute that evidence archive alongside this document when reproducibility is required.
@@ -119,7 +214,7 @@ Both gateway containers retained their container IDs during the live updates; th
 
 ## Failures, skips, and limits
 
-- The historical gRPC and enqueue figures have no saved raw request evidence in the reviewed verification archive; they are not recreated or treated as verified here.
+- P11 found and independently recalculated the original transport CSVs and registry JSONL records in the ignored local archive. Their numerical summaries are VERIFIED HISTORICAL; they do not establish current performance. The earlier text-export review could not inspect those raw files.
 - The page-like OCR comparison had severe failures and only two paired run clusters. Five failed requests recorded elapsed values beyond the 90-second receive timeout; the maximum was 17,573,222 ms. A host suspension or clock discontinuity was suspected, not established.
 - Three run-03 analysis attempts failed (IndentationError, KeyError, TypeError). Earlier generated analysis outputs were overwritten; request-level raw CSVs remain.
 - The first queue series used the wrong, larger image; it is retained but excluded from the corrected results. The corrected series still recorded seven IDs processed more than once.

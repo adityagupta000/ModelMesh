@@ -1,17 +1,34 @@
 config:
+  # Artillery 2.0.33. OPEN-LOOP SUBMISSION TRAFFIC, not completed inference.
+  # The default schedule offers 2250 requests and can exceed one key's 1000/min
+  # policy, depending on the request mix and window alignment. Use a memory
+  # stop condition; qualify expected quota refusals separately. Never rotate keys.
   target: "http://localhost:8000"
+  plugins:
+    expect:
+      reportFailuresAsErrors: true
+    metrics-by-endpoint: {}
+    ensure: {}
+  ensure:
+    conditions:
+      - expression: "http.responses == http.codes.200"
+      - expression: "vusers.completed == vusers.created"
   phases:
     - duration: 30
       arrivalRate: 5
-      name: baseline
+      name: submission-baseline
     - duration: 30
       arrivalRate: 20
-      name: realistic
+      name: submission-ramp
     - duration: 15
       arrivalRate: 100
-      name: spike
+      name: submission-spike
   payload:
-    path: "./load-test-vars.csv"
+    # Supply --payload /private/path/keys.csv; one headerless row, one key.
+    # Artillery 2.0.33 resolves payload paths before config templates, so an
+    # environment template in path would incorrectly prepend the script folder.
+    skipHeader: false
+    cast: false
     fields:
       - apiKey
 
@@ -23,7 +40,19 @@ scenarios:
           headers:
             Authorization: "Bearer {{ apiKey }}"
           formData:
-            file: "./fixtures/sample_document.jpg"
+            file:
+              fromFile: ./fixtures/sample_document.jpg
+          capture:
+            - json: '$.job_id'
+              as: acceptedJobId
+              strict: true
+            - json: '$.status'
+              as: acceptedStatus
+              strict: true
+          expect:
+            - statusCode: 200
+            - equals: ["{{ acceptedStatus }}", "queued"]
+            - jmespath: "type(job_id) == 'string' && length(job_id) > `0` && status == 'queued'"
 
   - name: "ASR transcription"
     flow:
@@ -32,7 +61,19 @@ scenarios:
           headers:
             Authorization: "Bearer {{ apiKey }}"
           formData:
-            file: "./fixtures/sample_audio.wav"
+            file:
+              fromFile: ./fixtures/sample_audio.wav
+          capture:
+            - json: '$.job_id'
+              as: acceptedJobId
+              strict: true
+            - json: '$.status'
+              as: acceptedStatus
+              strict: true
+          expect:
+            - statusCode: 200
+            - equals: ["{{ acceptedStatus }}", "queued"]
+            - jmespath: "type(job_id) == 'string' && length(job_id) > `0` && status == 'queued'"
 
   - name: "List models"
     flow:
@@ -40,3 +81,7 @@ scenarios:
           url: "/v1/models"
           headers:
             Authorization: "Bearer {{ apiKey }}"
+          expect:
+            - statusCode: 200
+            - contentType: json
+            - jmespath: "type(@) == 'array' && length(@) > `0` && contains([].name, 'doc-ocr') && contains([].name, 'asr')"

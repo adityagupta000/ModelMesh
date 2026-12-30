@@ -6,6 +6,7 @@ Evidence must be written outside the checkout; this command never flushes Redis.
 import argparse
 import asyncio
 from contextlib import suppress
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -203,6 +204,22 @@ async def verify(args):
         summary["stream_node_config"] = await redis.config_get("stream-node-max-*")
         (output / "terminal-states.json").write_text(json.dumps(states), encoding="utf-8")
         (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        if args.sanitized_output:
+            public = {key: summary[key] for key in (
+                "label", "offered", "accepted", "explicit_rejections", "unknown_outcomes",
+                "retained_before_consuming", "retained_entry_count", "unresolved_accepted",
+                "unexpected_outcomes", "pending", "live_entries_after", "leftover_payloads",
+                "active_count_after", "payload_bytes_after", "dlq_entries", "available_job_capacity",
+                "metric_jobs", "metrics", "timed_out", "redis_version", "payload_bytes", "payload_sha256",
+                "enqueue_seconds", "consume_and_reconcile_seconds", "clock", "source_sha256", "git_head")}
+            public["set_difference_counts"] = {key: len(summary[key]) for key in (
+                "missing_accepted_before", "unexpected_before", "accepted_missing_terminal", "unexpected_terminal")}
+            public["measurement"] = {"utc": datetime.now(timezone.utc).isoformat(),
+                                     "synthetic_inference": True, "units": "seconds and counts",
+                                     "successful_terminal_count": len(successes)}
+            with Path(args.sanitized_output).open('x', encoding='utf-8') as stream:
+                json.dump(public, stream, indent=2)
+                stream.write('\n')
         print(json.dumps(summary, indent=2), flush=True)
         expected = min(args.jobs, args.capacity)
         valid = (len(accepted) == expected and len(rejections) == args.jobs - expected and not unknown and not timed_out
@@ -235,6 +252,7 @@ def main():
     parser.add_argument("--redis-url", required=True)
     parser.add_argument("--redis-container", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--sanitized-output", help="new aggregate JSON file without IDs, hosts or personal paths")
     logging.getLogger("shared.consumer").setLevel(logging.WARNING)
     asyncio.run(verify(parser.parse_args()))
 

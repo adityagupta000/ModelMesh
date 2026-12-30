@@ -1,161 +1,191 @@
-import os
 #!/usr/bin/env python3
+"""Compare whole-file WebSockets using run-owned rows on modelmesh-smoke only.
+
+Set MODEL_MESH_BENCH_KEY privately to a disposable admin key. This tool never
+changes an existing model. Cleanup uses bound SQL against the verified smoke
+DB, because the public DELETE only disables rows. No credential is printed.
 """
-Compare WebSocket inference latency: HTTP-backed vs gRPC-backed workers.
-
-This times the actual code path that responds to protocol switching
-(/v1/ws/infer/{model_name}), unlike Artillery against /v1/infer/{model_name}
-which bypasses the registry's protocol field entirely.
-
-Usage:
-    python ws_latency_compare.py <admin_key> <model_name> <test_file> [n_requests]
-
-Example:
-    python ws_latency_compare.py $ADMIN_KEY doc-ocr test-image.png 20
-    python ws_latency_compare.py $ADMIN_KEY asr test-audio.wav 20
-"""
+import argparse
 import asyncio
+from datetime import datetime, timezone
+import hashlib
 import json
-import statistics
-import sys
+import os
+from pathlib import Path
+import secrets
+import subprocess
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import websockets
 
-GATEWAY_HTTP = os.environ.get("GW", "http://localhost:8000")
-GATEWAY_WS = os.environ.get("GW", "http://localhost:8000").replace("http://", "ws://")
+
+def socket_origin(base):
+    parts = urlsplit(base)
+    if parts.scheme not in ('http', 'https') or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError('invalid gateway origin')
+    return urlunsplit(('wss' if parts.scheme == 'https' else 'ws', parts.netloc, '', '', ''))
 
 
-async def get_model_id(admin_key: str, model_name: str) -> str:
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(f"{GATEWAY_HTTP}/v1/models/{model_name}")
-        resp.raise_for_status()
-        return resp.json()["id"]
+def verify_smoke(base):
+    socket_origin(base)
+    parts = urlsplit(base)
+    if parts.hostname not in ('localhost', '127.0.0.1') or parts.path not in ('', '/'):
+        raise ValueError('isolated loopback smoke origin required')
+    container = json.loads(subprocess.check_output(['docker', 'inspect', 'modelmesh-smoke-gateway-1'], text=True))[0]
+    labels = container['Config']['Labels']
+    ports = container['NetworkSettings']['Ports']['8000/tcp']
+    if (labels.get('com.docker.compose.project') != 'modelmesh-smoke' or not container['State']['Running']
+            or len(ports) != 1 or ports[0]['HostIp'] != '127.0.0.1' or int(ports[0]['HostPort']) != parts.port):
+        raise ValueError('gateway does not match isolated smoke project')
+    config = dict(v.split('=', 1) for v in container['Config']['Env'])
+    return set(config['MODEL_MESH_WORKER_ENDPOINTS'].split(','))
 
 
-async def set_protocol(admin_key: str, model_id: str, protocol: str, endpoint: str):
-    async with httpx.AsyncClient() as client:
-        resp = await client.patch(
-            f"{GATEWAY_HTTP}/v1/models/{model_id}",
-            headers={"Authorization": f"Bearer {admin_key}"},
-            json={"protocol": protocol, "endpoint": endpoint},
-        )
-        resp.raise_for_status()
-
-
-async def time_one_request(admin_key: str, model_name: str, file_bytes: bytes) -> float:
-    """Returns latency in ms for one full WS round trip (connect -> final result)."""
-    uri = f"{GATEWAY_WS}/v1/ws/infer/{model_name}?api_key={admin_key}&version=v1"
-    start = time.perf_counter()
-
-    async with websockets.connect(uri) as ws:
-        ready_raw = await ws.recv()
-        ready = json.loads(ready_raw)
-        if "error" in ready:
-            raise RuntimeError(f"Server error before send: {ready['error']}")
-
-        await ws.send(file_bytes)
-
-        while True:
-            msg_raw = await asyncio.wait_for(ws.recv(), timeout=30.0)
-            msg = json.loads(msg_raw)
-            if "error" in msg:
-                raise RuntimeError(f"Server error: {msg['error']}")
-            if msg.get("is_final"):
-                break
-            if "result" in msg:
-                break
-
-    elapsed_ms = (time.perf_counter() - start) * 1000
-    return elapsed_ms
-
-
-async def run_batch(admin_key: str, model_name: str, file_bytes: bytes, n: int) -> list:
-    latencies = []
-    for i in range(n):
-        try:
-            ms = await time_one_request(admin_key, model_name, file_bytes)
-            latencies.append(ms)
-            print(f"  request {i+1}/{n}: {ms:.1f} ms")
-        except Exception as e:
-            print(f"  request {i+1}/{n}: FAILED ({e})")
-    return latencies
-
-
-def summarize(label: str, latencies: list):
-    if not latencies:
-        print(f"\n{label}: no successful requests")
-        return
-    latencies_sorted = sorted(latencies)
-    n = len(latencies_sorted)
-    p50 = statistics.median(latencies_sorted)
-    p95 = latencies_sorted[min(int(n * 0.95), n - 1)]
-    p99 = latencies_sorted[min(int(n * 0.99), n - 1)]
-    print(f"\n{label} (n={n}):")
-    print(f"  min:    {min(latencies_sorted):.1f} ms")
-    print(f"  p50:    {p50:.1f} ms")
-    print(f"  p95:    {p95:.1f} ms")
-    print(f"  p99:    {p99:.1f} ms")
-    print(f"  max:    {max(latencies_sorted):.1f} ms")
-    print(f"  mean:   {statistics.mean(latencies_sorted):.1f} ms")
-
-
-HTTP_ENDPOINTS = {
-    "doc-ocr": "http://doc-ocr-worker.modelmesh.svc.cluster.local:8001/infer",
-    "asr": "http://asr-worker.modelmesh.svc.cluster.local:8002/infer",
-}
-GRPC_ENDPOINTS = {
-    "doc-ocr": "doc-ocr-worker.modelmesh.svc.cluster.local:50051",
-    "asr": "asr-worker.modelmesh.svc.cluster.local:50051",
-}
-
-
+DB_CLEANUP = r'''
+import asyncio,asyncpg,json,os,sys,re,uuid
 async def main():
-    if len(sys.argv) < 4:
-        print(__doc__)
-        sys.exit(1)
-
-    admin_key = sys.argv[1]
-    model_name = sys.argv[2]
-    test_file = sys.argv[3]
-    n = int(sys.argv[4]) if len(sys.argv) > 4 else 20
-
-    if model_name not in HTTP_ENDPOINTS:
-        print(f"Unknown model_name '{model_name}', expected one of {list(HTTP_ENDPOINTS)}")
-        sys.exit(1)
-
-    with open(test_file, "rb") as f:
-        file_bytes = f.read()
-
-    model_id = await get_model_id(admin_key, model_name)
-    print(f"Model '{model_name}' resolved to id={model_id}")
-
-    print(f"\n=== Setting {model_name} to protocol=http ===")
-    await set_protocol(admin_key, model_id, "http", HTTP_ENDPOINTS[model_name])
-    await asyncio.sleep(0.5)
-    print(f"Running {n} requests over WebSocket (http-backed)...")
-    http_latencies = await run_batch(admin_key, model_name, file_bytes, n)
-
-    print(f"\n=== Setting {model_name} to protocol=grpc ===")
-    await set_protocol(admin_key, model_id, "grpc", GRPC_ENDPOINTS[model_name])
-    await asyncio.sleep(0.5)
-    print(f"Running {n} requests over WebSocket (grpc-backed)...")
-    grpc_latencies = await run_batch(admin_key, model_name, file_bytes, n)
-
-    print("\n" + "=" * 50)
-    print(f"RESULTS: {model_name}, n={n} requests each")
-    print("=" * 50)
-    summarize("HTTP-backed", http_latencies)
-    summarize("gRPC-backed", grpc_latencies)
-
-    if http_latencies and grpc_latencies:
-        http_p50 = statistics.median(http_latencies)
-        grpc_p50 = statistics.median(grpc_latencies)
-        diff_pct = ((grpc_p50 - http_p50) / http_p50) * 100
-        direction = "slower" if diff_pct > 0 else "faster"
-        print(f"\ngRPC p50 is {abs(diff_pct):.1f}% {direction} than HTTP p50 for this payload/model.")
+    rows=json.load(sys.stdin)
+    if not 1<=len(rows)<=2 or not all(re.fullmatch(r'test-bench-[a-f0-9]{24}-(http|grpc)',r['name']) for r in rows):
+        raise RuntimeError('invalid scratch names')
+    c=await asyncpg.connect(os.environ['DATABASE_URL'])
+    try:
+        if await c.fetchval('SELECT current_database()')!='modelmesh': raise RuntimeError('wrong database')
+        for row in rows:
+            identity=uuid.UUID(row['id'])
+            await c.execute('DELETE FROM models WHERE id=$1 AND name=$2 AND version=$3',identity,row['name'],'v1')
+            if await c.fetchval('SELECT count(*) FROM models WHERE id=$1',identity): raise RuntimeError('scratch row remains')
+    finally: await c.close()
+asyncio.run(main())
+'''
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+def cleanup(rows):
+    if not rows:
+        return
+    result = subprocess.run(['docker', 'exec', '-i', 'modelmesh-smoke-gateway-1', 'python', '-c', DB_CLEANUP],
+                            input=json.dumps(rows), text=True, capture_output=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError('scratch cleanup failed; inspect smoke database privately')
+
+
+async def attempt(base, key, name, payload, model, protocol, sequence, warmup, mode):
+    started = time.monotonic()
+    row = {'sequence': sequence, 'protocol': protocol, 'model': model, 'warmup': warmup, 'mode': mode,
+           'fixture_sha256': hashlib.sha256(payload).hexdigest(), 'fixture_bytes': len(payload),
+           'outcome': 'failed', 'failure_category': None, 'connection_seconds': None,
+           'ready_seconds': None, 'inference_seconds': None, 'total_seconds': None}
+    try:
+        async with asyncio.timeout(90):
+            async with websockets.connect(socket_origin(base) + '/v1/ws/infer/' + name + '?version=v1',
+                                          open_timeout=5, close_timeout=2, max_size=12 * 1024 * 1024) as socket:
+                row['connection_seconds'] = time.monotonic() - started
+                await socket.send(json.dumps({'api_key': key}))
+                ready = json.loads(await socket.recv())
+                if not isinstance(ready, dict) or ready.get('status') != 'ready' or ready.get('protocol') != protocol:
+                    raise ValueError('invalid_ready')
+                row['ready_seconds'] = time.monotonic() - started
+                sent = time.monotonic()
+                await socket.send(payload)
+                result = json.loads(await socket.recv())
+                if not isinstance(result, dict) or result.get('is_final') is not True or 'error' in result:
+                    raise ValueError('invalid_final')
+                text = (result.get('result') or {}).get('text') if mode == 'unary' else result.get('partial')
+                if not isinstance(text, str) or (model == 'doc-ocr' and 'HELLO' not in text) or (model == 'asr' and text.strip()):
+                    raise ValueError('invalid_output')
+                row.update(outcome='success', inference_seconds=time.monotonic() - sent)
+    except TimeoutError:
+        row['failure_category'] = 'timeout'
+    except ValueError:
+        row['failure_category'] = 'invalid_response'
+    except Exception:
+        row['failure_category'] = 'transport_or_server_error'
+    row['total_seconds'] = time.monotonic() - started
+    return row
+
+
+async def compare(args):
+    key = os.environ.get('MODEL_MESH_BENCH_KEY')
+    if not key:
+        raise ValueError('set MODEL_MESH_BENCH_KEY privately')
+    allowed = verify_smoke(args.base)
+    http_endpoint = f'http://{args.model}-worker:8002/infer' if args.model == 'asr' else 'http://doc-ocr-worker:8001/infer'
+    grpc_endpoint = ('asr-worker' if args.model == 'asr' else 'doc-ocr-worker') + ':50051'
+    if not {http_endpoint, grpc_endpoint} <= allowed:
+        raise ValueError('known worker destinations are not configured')
+    prefix = 'test-bench-' + secrets.token_hex(12)
+    names = [prefix + '-http', prefix + '-grpc']
+    payload = Path(args.fixture).read_bytes()
+    rows = []
+    created = []
+    run_error = None
+    cleanup_verified = False
+    async with httpx.AsyncClient(base_url=args.base, headers={'Authorization': 'Bearer ' + key}, timeout=10,
+                                 follow_redirects=False) as client:
+        original = (await client.get('/v1/models')).json()
+        try:
+            for name, protocol, endpoint in zip(names, ('http', 'grpc'), (http_endpoint, grpc_endpoint)):
+                response = await client.post('/v1/models', json={'name': name, 'version': 'v1',
+                    'worker_name': 'doc-ocr-worker' if args.model == 'doc-ocr' else 'asr-worker',
+                    'protocol': protocol, 'endpoint': endpoint, 'supports_streaming': False})
+                if response.status_code != 200:
+                    raise RuntimeError('scratch registration failed')
+                created.append({'name': name, 'id': response.json()['id']})
+            for sequence in range(args.warmups + args.count):
+                # Alternate matching unary modes; ASR one-chunk mode is a separate series.
+                order = (0, 1) if sequence % 2 == 0 else (1, 0)
+                for index in order:
+                    rows.append(await attempt(args.base, key, names[index], payload, args.model,
+                                              ('http', 'grpc')[index], sequence, sequence < args.warmups, 'unary'))
+            if args.model == 'asr':
+                response = await client.get('/v1/models/' + names[1])
+                model_id = response.json()['id']
+                response = await client.patch('/v1/models/' + model_id, json={'supports_streaming': True})
+                if response.status_code != 200:
+                    raise RuntimeError('scratch streaming configuration failed')
+                for sequence in range(args.warmups + args.count):
+                    rows.append(await attempt(args.base, key, names[1], payload, args.model, 'grpc', sequence,
+                                              sequence < args.warmups, 'one-chunk'))
+        except Exception:
+            run_error = 'configuration_or_request_failed'
+        finally:
+            try:
+                cleanup(created)
+                current = (await client.get('/v1/models')).json()
+                if current != original:
+                    raise RuntimeError('original model listing changed')
+                cleanup_verified = True
+            except Exception:
+                run_error = 'cleanup_or_original_state_check_failed'
+    return {'utc': datetime.now(timezone.utc).isoformat(), 'attempts': rows,
+            'cleanup_verified': cleanup_verified, 'run_error': run_error,
+            'cleanup': 'delete only successfully created scratch IDs; compare original public listing',
+            'comparison': 'success counts first; no general transport speedup claim; connection included in total'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--base', default='http://127.0.0.1:18000')
+    parser.add_argument('--model', choices=('doc-ocr', 'asr'), required=True)
+    parser.add_argument('--fixture', required=True)
+    parser.add_argument('--count', type=int, default=6)
+    parser.add_argument('--warmups', type=int, default=1)
+    parser.add_argument('--output', required=True)
+    args = parser.parse_args()
+    if args.count < 1 or args.warmups < 1:
+        parser.error('positive counts and warm-ups required')
+    with Path(args.output).open('x', encoding='utf-8') as stream:
+        result = asyncio.run(compare(args))
+        json.dump(result, stream, indent=2)
+        stream.write('\n')
+    return 0 if result['attempts'] and not result['run_error'] and result['cleanup_verified'] and all(
+        r['outcome'] == 'success' for r in result['attempts']) else 1
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception:
+        print('Socket benchmark failed; inspect isolated configuration privately')
+        raise SystemExit(1)
