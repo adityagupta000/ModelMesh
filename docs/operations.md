@@ -30,7 +30,7 @@ Every environment variable the code reads (found by searching the whole codebase
 | `WHISPER_MODEL`    | `tiny`                               | ASR only. The image preloads `tiny`; another size would download at start-up   |
 | `CLICKHOUSE_HOST`  | unset                                | **Unset disables metrics.** Set to `clickhouse` in the Kubernetes manifests    |
 | `CLICKHOUSE_PORT`  | `8123`                               |                                                                                |
-| `HOSTNAME`         | `1`                                  | Part of the consumer name; the container runtime sets it                       |
+| `HOSTNAME`         | `1`                                  | Part of the consumer name alongside process ID and a random suffix             |
 
 Admission/deadline configuration belongs to the gateway. Obsolete worker payload-TTL and live-stream trimming settings have been removed; reclaim configuration is unchanged.
 
@@ -48,9 +48,9 @@ Admission/deadline configuration belongs to the gateway. Obsolete worker payload
 | --------------------------------------- | --------------------------------------------- |
 | Active / terminal metadata | Active until resolved; terminal owner/state retained together for 7,200 s from publication |
 | Expiry sweep | At most 100 due jobs per pass, with a one-second interval and bounded calls |
-| Retries and backoff                     | 3 retries, sleeps of 2, 4, 8 s                |
+| Retries and backoff                     | 3 Redis-scheduled retries due after 2, 4, 8 s; at most 4 reserved model starts |
 | Dead-letter stream cap                  | about 1,000 entries                           |
-| Consumer read                           | 1 entry, block 5 s                            |
+| Consumer read                           | 1 entry, block at most 50 ms                  |
 | Maintenance interval                    | 30 s                                          |
 | Rate-limit window                       | 60 s                                          |
 | JWT lifetime                            | 24 hours                                      |
@@ -100,6 +100,9 @@ docker compose exec redis redis-cli GET inference:payload_bytes
 docker compose exec redis redis-cli XLEN inference_jobs:doc-ocr-worker
 docker compose exec redis redis-cli XPENDING inference_jobs:doc-ocr-worker doc-ocr-worker_group
 docker compose exec redis redis-cli XPENDING inference_jobs:asr-worker asr-worker_group
+docker compose exec redis redis-cli ZCARD inference:retry:doc-ocr-worker
+docker compose exec redis redis-cli ZCARD inference:retry:asr-worker
+docker compose exec redis redis-cli ZRANGE inference:retry:doc-ocr-worker 0 9 WITHSCORES
 docker compose exec redis redis-cli XREAD COUNT 10 STREAMS inference_jobs_dlq 0
 docker compose exec redis redis-cli INFO memory
 ```
@@ -112,7 +115,7 @@ failure ledger. Do not delete live entries or manually decrement counters.
 
 ### Logs
 
-Workers log retry IDs/counts and periodic active/pending counts. Unexpected model
+Workers log periodic active/pending counts. Unexpected model
 errors use fixed public messages and safe diagnostic categories. Optional metrics
 remain best effort after a winning terminal transition. Do not log payload bytes,
 credentials or raw service exceptions.
@@ -183,6 +186,32 @@ Redis container. Never change maxmemory/policy on shared test, smoke or user Red
 The provisional 4 KiB/job allowance and 20% reserve do not guarantee arbitrary
 result sizes; lower the admission budget if measured reserve is insufficient.
 
+### Recovery checks
+
+Use `python -m pytest -q tests/test_consumer_reliability.py
+tests/test_crash_recovery.py tests/test_queue_lifecycle.py` with the isolated
+test helper. The crash suite starts disposable Python children against an
+owned Redis 7 service and exits them at six points: before begin, after begin,
+after scheduling, after due transfer, after terminal publication and while a
+prior owner is still finishing. It records public state, pending count,
+reserved starts, delayed membership, DLQ, capacity and recovery duration.
+The after-begin case ended after four reserved starts with one failed result
+and one diagnostic; no fifth model call occurred. An ambiguous terminal reply
+did not produce a second result or release. A slow old owner could still
+finish its native model call, but its stale result did not replace the new
+owner's terminal result. A duplicate model execution remains possible after
+a crash; terminal publication and capacity release remained singular in
+these checks.
+
+For an incident, inspect `starts` and `attempt` in `job:<id>`, its original
+stream entry's pending consumer/idle time, the per-worker retry score and
+`inference:deadlines`. A future score means the job is deliberately delayed;
+leave its PEL entry and capacity reservation intact. After a worker restart,
+the same group reclaims stale pending entries. If the group was lost, it is
+recreated from the live stream's beginning. Missing entries must be resolved
+by the deadline path; neither XLEN nor a missing PEL row proves success.
+Do not manually remove an active ID or decrement the byte counter.
+
 ## Troubleshooting
 
 ```mermaid
@@ -207,7 +236,8 @@ flowchart TD
 | `404 Unknown model` for an existing model                            | Its only active version is not `v1` and you did not pin it, or the only version is disabled and not `v1`; see [Registry and canary](registry-and-canary.md#how-a-model-version-is-chosen-rest) |
 | `404 Job not found or expired`                                       | Retained terminal result expired, unknown ID, or foreign owner; overdue active work becomes failed                                                                                                                     |
 | Job `failed` with `Invalid image data` or `Invalid audio data`       | Permanent input error; no retries were attempted                                                                                                                                               |
-| Job `failed` after about 14 s of waiting                             | A transient error was retried 3 times; the public error is fixed and the diagnostic reason is safe                                                                                                                  |
+| Job `processing` while its entry is pending | Check its stream ID in `inference:retry:<worker>`. A due score is Redis milliseconds; a scheduled entry retains its original pending ID and capacity. Do not ACK or delete it manually. |
+| Job `failed` after three delayed retries | Check persisted `starts` (maximum 4), DLQ safe reason and deadline. A fresh worker can reclaim after `RECLAIM_IDLE_MS`; a dead worker can consume its start budget. |
 | Jobs complete but ClickHouse has no rows                             | `CLICKHOUSE_HOST` unset, DDL not applied, or the back-off window; look for `metric insert failed`                                                                                              |
 | Canary receives no traffic                                           | `canary_percent` is set on the wrong row (it is read from the highest version), the model has fewer than two active versions, or you are using the WebSocket path or `?version=`               |
 | WebSocket closes 4401 / 4404 / 4503 / 1009                           | Bad or missing key / unknown model or version / disabled model / message above `MAX_UPLOAD_BYTES`                                                                                              |
