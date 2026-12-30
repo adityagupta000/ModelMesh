@@ -30,6 +30,7 @@ stateDiagram-v2
 | `inference:deadlines` | One active membership per queued/processing job; also retains an interrupted terminal cleanup until it can release capacity |
 | `inference:payload_bytes` | Exact reserved payload-byte sum, including pending retries; release uses the size stored in the hash even if the raw payload expired |
 | `inference_jobs:<worker>` | One live entry per accepted job until terminal cleanup ACKs/deletes that matching entry; no MAXLEN |
+| `inference:retry:<worker>` | Due time by original stream entry ID for a durable delayed retry; removed on a due transfer or terminal cleanup |
 | `inference_jobs_dlq` | Safe failure category and identifying model/job metadata; approximate 1,000-entry diagnostic history, not a complete failure ledger |
 
 Active metadata has no blind expiry. A terminal hash retains owner and final state
@@ -67,10 +68,23 @@ one entry at a time from its own stream. `queue_store.py` contains the Redis-onl
 admission, begin, finish, expiry and owner-read operations.
 
 Before each model attempt, begin checks active membership, Redis time, exact worker
-and stream entry, pending consumer and attempt token. Ordinary retries keep that
-same pending entry and retain the existing inline waits of 2, 4 and 8 seconds. No
-retry re-appends or trims live work. Blocking retries, reclaim batches and crash
-attempt limits have not been redesigned here.
+and stream entry, pending consumer, and absence of a future retry. It increments
+the Redis-backed start count before invoking the model. At most four starts are
+reserved across exceptions and crashes, including starts whose processes die
+before returning. Transient failures after starts 1, 2 and 3 schedule the same
+pending entry for 2, 4 and 8 seconds. The consumer immediately selects other
+work. A due retry transfers ownership atomically; it never appends a new entry.
+The public state remains processing while delayed.
+
+Fresh entries, due retries and stale pending entries rotate through bounded
+selection. Reads block for at most 50 ms, and idle loops yield. Reclaim uses a
+cursor and one entry per claim. A recreated group starts from the original stream
+and rediscovers live work. Missing Redis 7 PEL entries are not reported as
+successes; the deadline index remains responsible for unresolved jobs.
+Consumer names include process identity. Slow inference runs in a thread while
+the consumer checks and refreshes its pending lease before half the configured
+reclaim idle interval. A lost lease or deadline makes its late output inert.
+Cancelling the await cannot stop native model code already running in a thread.
 
 Success, permanent input failure, exhausted retries and expiry use one conditional
 finish operation. A stale consumer cannot publish over a replacement attempt. The
@@ -133,8 +147,35 @@ against a shared stack.
    an old gateway does not understand new-format results. Keep the new polling
    reader available until their retention expires before a full rollback.
 
-Redis persistence and repeated model execution after crashes remain separate
-limitations. This is not an exactly-once inference or unlimited durability claim.
+Repeated model execution can still happen after crashes or lease loss, though
+stale output cannot overwrite a newer terminal result. The four-start limit
+counts reserved begins, so it can end a job after four processes die before
+producing a model result. Metrics are best effort and may be absent after an
+ambiguous write reply. Redis persistence remains a separate limitation; this
+does not establish exactly-once inference or unlimited durability.
+
+### Verified local recovery behavior
+
+The focused command is `python -m pytest -q
+tests/test_consumer_reliability.py tests/test_crash_recovery.py
+tests/test_queue_lifecycle.py` inside the isolated test helper environment.
+The crash tests use disposable Python children and a separate, owned Redis 7
+service; inference is deterministic stub logic. One elapsed test observed
+2.012, 4.063 and 8.029 seconds between model starts for the 2/4/8-second
+schedule (test tolerance: 0.5 seconds beyond each due interval). A two-job
+probe on the same 1-byte inputs observed healthy B finish 14.054 seconds
+after failing A began before this change, and 0.037 seconds afterward, ahead
+of A's first retry at 2.242 seconds. These are individual local observations,
+not throughput estimates.
+
+The guarded command `python scripts/verify_backlog.py --jobs 12000
+--redis-url redis://127.0.0.1:16380/9 --redis-container modelmesh-p04-redis
+--output <private-evidence-directory>` ran against an empty dedicated DB in
+Redis 7.4.12 with a 256-byte fixture. It admitted 10,000 jobs, refused 2,000
+at the count cap, and reconciled exactly 10,000 terminal successes with zero
+missing IDs, pending entries, live entries, payload leftovers, active
+reservations or reserved bytes. The actual consumer used stub inference here;
+separate real smoke checks exercised both default OCR and ASR models.
 
 ## The workers
 
