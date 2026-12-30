@@ -226,27 +226,38 @@ try:
             return value['key']
         key = issue(100)
         passed('auth')
-        def submit(model, payload=None):
+        def submit(model, payload=None, deadline=None):
             path = fixtures[model]
             data = path.read_bytes() if payload is None else payload
             code, value = call('POST', '/v1/infer/' + model, key,
-                               files={'file':(path.name, data, 'application/octet-stream')})
-            require(code == 200 and isinstance(value, dict) and value.get('job_id'), 'job submission failed')
+                               files={'file':(path.name, data, 'application/octet-stream')},
+                               timeout=max(.001, deadline-time.monotonic()) if deadline is not None else 60)
+            require(code == 200 and isinstance(value, dict) and isinstance(value.get('job_id'), str)
+                    and value['job_id'].strip() and value.get('status') == 'queued', 'job submission failed')
             return value['job_id']
-        def poll(job_id):
-            deadline = time.monotonic() + 180
+        def poll(job_id, deadline=None):
+            if deadline is None:
+                deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
-                code, value = call('GET', '/v1/jobs/' + job_id, key)
+                code, value = call('GET', '/v1/jobs/' + job_id, key,
+                                   timeout=max(.001, deadline - time.monotonic()))
+                require(time.monotonic() <= deadline, 'job deadline exceeded')
                 require(code == 200 and isinstance(value, dict), 'job polling failed')
                 if value.get('status') in {'success','failed'}:
                     return value
-                time.sleep(0.5)
+                require(value.get('status') in {'queued', 'processing'}, 'invalid job state')
+                time.sleep(min(.1, max(0, deadline - time.monotonic())))
             raise SmokeFailure('job deadline exceeded')
         for model in ('doc-ocr','asr'):
-            result = poll(submit(model))
+            deadline = time.monotonic() + 180
+            result = poll(submit(model, deadline=deadline), deadline)
             require(result.get('status') == 'success', 'inference job failed')
+            require(isinstance(result.get('result'), dict) and isinstance(result['result'].get('text'), str),
+                    'invalid inference result')
             if model == 'doc-ocr':
                 require('HELLO' in result.get('result',{}).get('text',''), 'OCR fixture text missing')
+            else:
+                require(not result['result']['text'].strip(), 'silence fixture output invalid')
             passed(model + '-job')
         spec = importlib.util.spec_from_file_location('smoke_ws_client', 'test_ws_client.py')
         websocket_client = importlib.util.module_from_spec(spec)
@@ -276,11 +287,36 @@ try:
         passed('bad-upload')
         for model in ('doc-ocr','asr') if args.latency else ():
             elapsed = []
+            unsuccessful = []
             for _ in range(args.latency):
                 started = time.perf_counter()
-                require(poll(submit(model)).get('status') == 'success', 'latency job failed')
-                elapsed.append(time.perf_counter() - started)
-            print(f'LATENCY {model}: median={statistics.median(elapsed):.3f}s p95={sorted(elapsed)[math.ceil(.95*len(elapsed))-1]:.3f}s (client-observed; nearest-rank p95)')
+                try:
+                    deadline = time.monotonic() + 180
+                    result = poll(submit(model, deadline=deadline), deadline)
+                    valid = result.get('status') == 'success' and isinstance(result.get('result'), dict) and isinstance(result['result'].get('text'), str)
+                    if model == 'doc-ocr':
+                        valid = valid and 'HELLO' in result['result']['text']
+                    else:
+                        valid = valid and not result['result']['text'].strip()
+                    (elapsed if valid else unsuccessful).append(time.perf_counter() - started)
+                except (SmokeFailure, httpx.HTTPError):
+                    unsuccessful.append(time.perf_counter() - started)
+            def quantile(p):
+                ordered = sorted(elapsed)
+                if not ordered:
+                    return None
+                r = (len(ordered) - 1) * p
+                return ordered[math.floor(r)] + (ordered[math.ceil(r)] - ordered[math.floor(r)]) * (r - math.floor(r))
+            print('LATENCY ' + json.dumps({'model': model, 'offered': args.latency, 'successful_seconds': elapsed,
+                  'unsuccessful_seconds': unsuccessful, 'p50_seconds': quantile(.5), 'p95_seconds': quantile(.95),
+                  'p99_seconds': quantile(.99), 'units': 'seconds', 'clock': 'perf_counter',
+                  'success_count': len(elapsed), 'unsuccessful_count': len(unsuccessful),
+                  'min_seconds': min(elapsed) if elapsed else None, 'max_seconds': max(elapsed) if elapsed else None,
+                  'mean_seconds': statistics.mean(elapsed) if elapsed else None,
+                  'spread_seconds': max(elapsed)-min(elapsed) if elapsed else None,
+                  'boundary': 'before submission to first observed terminal', 'poll_seconds': .1,
+                  'percentile': 'linear r=(n-1)p; small-sample tail estimate'}, allow_nan=False))
+            require(not unsuccessful, 'latency samples include unsuccessful outcomes')
     exit_code = 0
 except InterruptedError:
     print('SMOKE: interrupted; cleaning temporary access', flush=True)
