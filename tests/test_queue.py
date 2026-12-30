@@ -3,12 +3,24 @@ import pytest
 from job_queue import enqueue_job, get_job_status
 from registry import ModelRecord
 from queue_store import stream_key, DEADLINES, PAYLOAD_BYTES
+from job_queue import request_identity
 
 pytestmark = pytest.mark.asyncio(scope="session")
 
 
 def model():
     return ModelRecord("model-id", "doc-ocr", "v1", "doc-ocr-worker", "http", "http://unused", "active")
+
+
+async def test_request_fingerprint_has_unambiguous_fields_and_explicit_pin():
+    base = request_identity('owner', 'key', 'doc-ocr', None, b'payload')
+    assert base == request_identity('owner', 'key', 'doc-ocr', None, b'payload')
+    assert 'owner' not in base[0] and 'key' not in base[0]
+    for name, pin, payload in [('doc-ocr', 'v1', b'payload'), ('asr', None, b'payload'),
+                               ('doc-ocr', None, b'payload\x00')]:
+        assert request_identity('owner', 'key', name, pin, payload)[1] != base[1]
+    assert request_identity('owner2', 'key', 'doc-ocr', None, b'payload')[0] != base[0]
+    assert request_identity('a:b', 'c', 'doc-ocr', None, b'payload')[0] != request_identity('a', 'b:c', 'doc-ocr', None, b'payload')[0]
 
 
 async def test_enqueue_job_atomically_stores_payload_and_linked_stream_entry(redis_client):
