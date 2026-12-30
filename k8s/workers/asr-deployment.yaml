@@ -32,6 +32,10 @@ spec:
               value: "300000"
             - name: GRPC_MAX_WORKERS
               value: "3"
+            - name: MAX_AUDIO_SECONDS
+              value: "300"
+            - name: MAX_STREAM_CHUNKS
+              value: "64"
           ports:
             - containerPort: 8002
             - containerPort: 50051
