@@ -61,7 +61,7 @@ erDiagram
 | `users`    | `password_hash` is bcrypt. Email is unique                                                                                                                                                                                                          |
 | `api_keys` | Only the **SHA-256 hex** of the key is stored; the raw key is shown once at creation. `rate_limit_per_min` defaults to 60. `is_admin` and `revoked` default to false. Deleting a user cascades to their keys                                        |
 | `models`   | `UNIQUE (name, version)`. Constraints (named): `protocol` in `http`/`grpc`; `status` in `active`/`disabled`/`deleted`; `canary_percent` between 0 and 100 (default 0, not null). `supports_streaming` defaults to false. `version` defaults to `v1` |
-| `requests` | **Never written or read by any code.** It exists in `db/init.sql` and the Kubernetes ConfigMap only (checked by searching the whole repository)                                                                                                     |
+| `requests` | Unused by runtime gateway/worker paths; test and safety fixtures inspect it. Its schema is defined in `db/init.sql` and the Kubernetes ConfigMap ; preserve the table and its existing rows                                                                                                     |
 
 The extension `pgcrypto` is created by `init.sql`; the admin-promotion SQL below relies on its `digest()` function.
 
@@ -110,7 +110,7 @@ WHERE key_hash = encode(digest('<the raw API key>', 'sha256'), 'hex');
 
 ### Where schema and code disagree
 
-- `status = 'deleted'` is allowed by the constraint, but no code path sets it. `DELETE /v1/models/{id}` sets `disabled`.
+- `status = 'deleted'` is allowed by the constraint, but no public API path sets it. `DELETE /v1/models/{id}` sets `disabled`.
 - Owner JWT endpoints list key metadata and revoke ordinary keys; operator SQL manages admin status.
 - `requests` is dead schema.
 
