@@ -13,13 +13,15 @@ data:
 
     CREATE TABLE IF NOT EXISTS api_keys (
         id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        user_id            UUID REFERENCES users(id) ON DELETE CASCADE,
+        user_id            UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         key_hash           TEXT UNIQUE NOT NULL,
-        rate_limit_per_min INT DEFAULT 60,
-        is_admin           BOOLEAN DEFAULT FALSE,
+        rate_limit_per_min INT NOT NULL DEFAULT 60 CONSTRAINT api_keys_rate_limit_chk CHECK (rate_limit_per_min BETWEEN 1 AND 1000),
+        is_admin           BOOLEAN NOT NULL DEFAULT FALSE,
         created_at         TIMESTAMPTZ DEFAULT now(),
-        revoked            BOOLEAN DEFAULT FALSE
+        revoked            BOOLEAN NOT NULL DEFAULT FALSE
     );
+
+    CREATE INDEX IF NOT EXISTS api_keys_active_user_idx ON api_keys(user_id) WHERE revoked = FALSE;
 
     CREATE TABLE IF NOT EXISTS models (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

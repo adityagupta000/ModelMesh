@@ -82,6 +82,22 @@ async def test_register_rejects_short_password(client):
     assert resp.status_code == 422
 
 
+@pytest.mark.parametrize('password,expected', [('a'*72,200), ('a'*73,422), ('é'*36,200), ('é'*36+'a',422)])
+async def test_registration_password_utf8_boundary(client, password, expected):
+    response = await client.post('/v1/auth/register', json={'email': 'test_'+secrets.token_hex(4)+'@example.com', 'password': password})
+    assert response.status_code == expected
+
+
+async def test_legacy_overlength_bcrypt_behavior_remains_compatible(client, db):
+    import auth
+    email = 'legacy-'+secrets.token_hex(4)+'@example.com'
+    hashed = auth.hash_password('x'*73)
+    assert auth.verify_password('x'*72, hashed)  # Pinned bcrypt4.1.3 historical behavior.
+    await db.execute('INSERT INTO users(email,password_hash) VALUES(:e,:p)', {'e': email, 'p': hashed})
+    response = await client.post('/v1/auth/login', json={'email': email, 'password': 'x'*73})
+    assert response.status_code == 200
+
+
 async def test_existing_short_password_can_still_login(client, db):
     import auth as _auth
 

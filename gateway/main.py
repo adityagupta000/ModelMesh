@@ -6,9 +6,11 @@ import os
 import time
 import random
 import re
+from uuid import UUID
+from asyncpg import PostgresError
 
 import httpx
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, WebSocket, WebSocketDisconnect, Request
 
 from db import database, redis, connect, disconnect
 from auth import (
@@ -21,8 +23,10 @@ from auth import (
     verify_admin_key,
     lookup_key,
     ApiKeyRecord,
+    list_api_keys,
+    revoke_api_key,
 )
-from rate_limit import check_rate_limit
+from rate_limit import check_rate_limit, check_auth_limit, positive_policy
 import registry
 from job_queue import enqueue_job, enqueue_idempotent, replay_job, request_identity, get_job_status as _get_job_status
 from grpc_client import call_worker_grpc
@@ -34,6 +38,7 @@ from schemas import (
     TokenResponse,
     ApiKeyCreate,
     ApiKeyResponse,
+    ApiKeyListItem,
     ModelRegistration,
     ModelUpdate,
 )
@@ -58,6 +63,8 @@ async def expiry_loop(client):
 @asynccontextmanager
 async def lifespan(application):
     application.state.queue_config = QueueConfig.from_env()
+    for name, default in [('MAX_ACTIVE_KEYS_PER_USER', 5), ('USER_INFER_RPM', 1000), ('REGISTER_RPM', 10), ('LOGIN_RPM', 30)]:
+        positive_policy(name, default)
     task = None
     try:
         await connect()
@@ -77,6 +84,37 @@ async def lifespan(application):
 app = FastAPI(title="ModelMesh Gateway", version="1.0.0", lifespan=lifespan)
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "10485760"))
 logger = logging.getLogger(__name__)
+_bcrypt_slots = asyncio.Semaphore(4)
+
+
+async def _bcrypt(function, *args):
+    async with _bcrypt_slots:
+        task = asyncio.create_task(asyncio.to_thread(function, *args))
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if not task.done():
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+
+
+async def _auth_db(operation):
+    try:
+        return await operation
+    except (PostgresError, OSError):
+        raise HTTPException(503, 'Authentication service unavailable') from None
+
+
+async def _auth_throttle(request, operation):
+    peer = request.client.host if request.client else 'unknown'
+    try:
+        await check_auth_limit(redis, operation, peer)
+    except (RedisConnectionError, RedisTimeoutError, ResponseError) as exc:
+        if not expected_redis_error(exc):
+            raise
+        raise HTTPException(503, 'Authentication service unavailable', headers={'Retry-After': '1'}) from None
 
 
 class _ApiKeyAccessLogFilter(logging.Filter):
@@ -132,7 +170,7 @@ def _queue_http_error(exc):
 
 async def _rate_limit(key):
     try:
-        await check_rate_limit(key.id, key.rate_limit_per_min, redis)
+        await check_rate_limit(key.id, key.rate_limit_per_min, redis, key.user_id)
     except (RedisConnectionError, RedisTimeoutError, ResponseError) as exc:
         if not expected_redis_error(exc):
             raise
@@ -181,26 +219,25 @@ def _vnum(model) -> int:
 # ── auth endpoints ────────────────────────────────────────────────────────────
 
 @app.post("/v1/auth/register", tags=["auth"])
-async def register(payload: UserCreate):
-    existing = await database.fetch_one(
-        "SELECT id FROM users WHERE email = :email", {"email": payload.email}
-    )
-    if existing:
-        raise HTTPException(400, "Email already registered")
-    password_hash = hash_password(payload.password)
-    await database.execute(
-        "INSERT INTO users (email, password_hash) VALUES (:email, :pw)",
+async def register(payload: UserCreate, request: Request):
+    await _auth_throttle(request, 'register')
+    password_hash = await _bcrypt(hash_password, payload.password)
+    created = await _auth_db(database.fetch_val(
+        "INSERT INTO users (email, password_hash) VALUES (:email, :pw) ON CONFLICT (email) DO NOTHING RETURNING id",
         {"email": payload.email, "pw": password_hash},
-    )
+    ))
+    if created is None:
+        raise HTTPException(400, "Email already registered")
     return {"message": "User registered"}
 
 
 @app.post("/v1/auth/login", response_model=TokenResponse, tags=["auth"])
-async def login(payload: LoginRequest):
-    row = await database.fetch_one(
+async def login(payload: LoginRequest, request: Request):
+    await _auth_throttle(request, 'login')
+    row = await _auth_db(database.fetch_one(
         "SELECT id, password_hash FROM users WHERE email = :email", {"email": payload.email}
-    )
-    if not row or not verify_password(payload.password, row["password_hash"]):
+    ))
+    if not row or not await _bcrypt(verify_password, payload.password, row["password_hash"]):
         raise HTTPException(401, "Invalid credentials")
     token = create_access_token(str(row["id"]))
     return {"access_token": token}
@@ -208,8 +245,24 @@ async def login(payload: LoginRequest):
 
 @app.post("/v1/auth/api-keys", response_model=ApiKeyResponse, tags=["auth"])
 async def issue_api_key(payload: ApiKeyCreate, user_id=_jwt_dep()):
-    raw_key = await create_api_key(database, user_id, payload.rate_limit_per_min)
+    raw_key = await _auth_db(create_api_key(database, user_id, payload.rate_limit_per_min))
     return {"key": raw_key, "rate_limit_per_min": payload.rate_limit_per_min}
+
+
+@app.get('/v1/auth/api-keys', response_model=list[ApiKeyListItem], tags=['auth'])
+async def owned_api_keys(user_id=_jwt_dep()):
+    return [dict(row) for row in await _auth_db(list_api_keys(database, user_id))]
+
+
+@app.delete('/v1/auth/api-keys/{key_id}', tags=['auth'])
+async def revoke_owned_api_key(key_id: str, user_id=_jwt_dep()):
+    try:
+        ident = str(UUID(key_id))
+    except ValueError:
+        raise HTTPException(404, 'API key not found') from None
+    if await _auth_db(revoke_api_key(database, user_id, ident)) is None:
+        raise HTTPException(404, 'API key not found')
+    return {'status': 'revoked'}
 
 
 # ── inference endpoint ────────────────────────────────────────────────────────

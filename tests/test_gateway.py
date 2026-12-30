@@ -27,6 +27,36 @@ async def test_keyed_replay_requires_authentication(client, regular_key):
     assert missing.status_code == 401
 
 
+async def test_account_quota_shared_between_rest_and_websocket(client, db, redis_client, monkeypatch):
+    import auth
+    import secrets
+    ident = str(await db.fetch_val('INSERT INTO users(email,password_hash) VALUES(:e,:p) RETURNING id',
+                                  {'e': 'test_'+secrets.token_hex(4)+'@example.com', 'p': auth.hash_password('testpass')}))
+    raw = [await auth.create_api_key(db, ident) for _ in range(2)]
+    monkeypatch.setenv('USER_INFER_RPM', '2')
+    first = await client.post('/v1/infer/doc-ocr', headers=auth_header(raw[0]), files={'file': ('x', b'payload')})
+    assert first.status_code == 200
+    class Socket:
+        query_params = {'api_key': raw[1]}
+        def __init__(self): self.sent = []
+        async def accept(self): pass
+        async def send_json(self, value): self.sent.append(value)
+        async def receive_bytes(self): return b'payload'
+        async def close(self, **kwargs): pass
+    monkeypatch.setattr(main, 'route_request', AsyncMock(return_value={'text': 'stub'}))
+    socket = Socket()
+    await main.ws_infer(socket, 'doc-ocr')
+    assert socket.sent[-1] == {'result': {'text': 'stub'}, 'is_final': True}
+    third = await client.post('/v1/infer/doc-ocr', headers=auth_header(raw[1]), files={'file': ('x', b'payload')})
+    assert third.status_code == 429
+    assert int(await redis_client.get('rl:user:'+ident)) == 3
+    from redis.exceptions import ConnectionError
+    monkeypatch.setattr(main, 'check_rate_limit', AsyncMock(side_effect=ConnectionError('private')))
+    failed = Socket()
+    await main.ws_infer(failed, 'doc-ocr')
+    assert failed.sent == [{'error': '503: Queue service unavailable'}]
+
+
 class _StubResponse:
     def raise_for_status(self):
         return None

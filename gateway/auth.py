@@ -6,11 +6,13 @@ from typing import Optional
 
 import bcrypt
 import jwt
+from asyncpg import PostgresError
 from databases import Database
 from fastapi import HTTPException, Header
 from dataclasses import dataclass
 
 from db import database
+from rate_limit import positive_policy
 
 def load_signing_secret() -> str:
     value = os.getenv("JWT_SECRET", "")
@@ -65,25 +67,42 @@ async def create_api_key(
 ) -> str:
     raw_key = secrets.token_urlsafe(32)
     key_hash = _hash_key(raw_key)
-    await db.execute(
-        """INSERT INTO api_keys (user_id, key_hash, rate_limit_per_min, is_admin)
-           VALUES (:user_id, :key_hash, :rate_limit_per_min, :is_admin)""",
-        {
-            "user_id": user_id,
-            "key_hash": key_hash,
-            "rate_limit_per_min": rate_limit_per_min,
-            "is_admin": is_admin,
-        },
-    )
+    if not 1 <= rate_limit_per_min <= 1000:
+        raise HTTPException(422, "Key rate limit must be between 1 and 1000")
+    async with db.transaction():
+        owner = await db.fetch_one('SELECT id FROM users WHERE id=:id FOR UPDATE', {'id': user_id})
+        if owner is None:
+            raise HTTPException(401, 'Unknown account')
+        active = await db.fetch_val('SELECT count(*) FROM api_keys WHERE user_id=:id AND revoked=FALSE', {'id': user_id})
+        if active >= positive_policy('MAX_ACTIVE_KEYS_PER_USER', 5):
+            raise HTTPException(409, 'Active API key limit reached')
+        await db.execute(
+            """INSERT INTO api_keys (user_id, key_hash, rate_limit_per_min, is_admin)
+               VALUES (:user_id, :key_hash, :rate_limit_per_min, :is_admin)""",
+            {"user_id": user_id, "key_hash": key_hash,
+             "rate_limit_per_min": rate_limit_per_min, "is_admin": is_admin},
+        )
     return raw_key
+
+
+async def list_api_keys(db, user_id):
+    return await db.fetch_all('SELECT id, created_at, rate_limit_per_min, revoked FROM api_keys WHERE user_id=:id ORDER BY created_at, id', {'id': user_id})
+
+
+async def revoke_api_key(db, user_id, key_id):
+    return await db.fetch_val('UPDATE api_keys SET revoked=TRUE WHERE id=:id AND user_id=:owner AND is_admin=FALSE RETURNING id',
+                               {'id': key_id, 'owner': user_id})
 
 
 async def lookup_key(db: Database, raw_key: str) -> Optional[ApiKeyRecord]:
     key_hash = _hash_key(raw_key)
-    row = await db.fetch_one(
-        "SELECT id, user_id, rate_limit_per_min, is_admin FROM api_keys WHERE key_hash = :h AND revoked = FALSE",
-        {"h": key_hash},
-    )
+    try:
+        row = await db.fetch_one(
+            "SELECT id, user_id, rate_limit_per_min, is_admin FROM api_keys WHERE key_hash = :h AND revoked = FALSE",
+            {"h": key_hash},
+        )
+    except (PostgresError, OSError):
+        raise HTTPException(503, 'Authentication service unavailable') from None
     if not row:
         return None
     return ApiKeyRecord(
