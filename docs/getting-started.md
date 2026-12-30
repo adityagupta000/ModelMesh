@@ -4,16 +4,16 @@ From a fresh clone to a first inference, with Docker Compose (the main path) or 
 
 ## Prerequisites
 
-| Need                                 | For                                                                                                                           |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| Docker with the Compose plugin       | Running the stack                                                                                                             |
-| About 10 GB of free disk             | Images: PyTorch (CPU) plus the EasyOCR and Whisper weights, which are **downloaded at image build time**                      |
-| `curl` and `jq`                      | The manual HTTP examples                                                                                               |
-| Several GiB of free memory           | The OCR and ASR containers each reported about 1.1 to 1.2 GiB at rest (see [Operations](operations.md#resource-sizing))       |
-| Python 3.11 with Bash (including Git Bash) | Tests and smoke client; reuse the environment from [Testing](testing.md#running-the-tests) |
-| minikube and `kubectl`               | The Kubernetes path only                                                                                                      |
+| Need                                                      | For                                                                                                      |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Docker with the Compose plugin                            | Running the stack                                                                                        |
+| Disk for base/dependency/model layers and build caches    | Images: PyTorch (CPU) plus the EasyOCR and Whisper weights, which are **downloaded at image build time** |
+| `curl` and `jq`                                           | The manual HTTP examples                                                                                 |
+| Memory for simultaneous model processes and data services | Measure actual model peaks and concurrent services (see [Operations](operations.md#resource-sizing))     |
+| Python 3.11 with Bash (including Git Bash)                | Tests and smoke client; reuse the environment from [Testing](testing.md#running-the-tests)               |
+| minikube and `kubectl`                                    | The Kubernetes path only                                                                                 |
 
-**Expect the first build on a new builder to be slow.** On the author's Windows laptop the first `docker compose up --build` took about **51 minutes**. Later starts take seconds.
+A fresh builder downloads missing layers, dependencies and default model weights. No controlled cold-build duration is established. Repeated starts reuse existing images and compatible volumes. See the [results ledger](local-verification-results.md) for measured environments; cached builds are not cold-build baselines.
 
 ## Run with Docker Compose
 
@@ -59,12 +59,12 @@ private; `.env.example` contains empty required values only.
 
 What starts:
 
-| Service             | Host ports                |
-| ------------------- | ------------------------- |
-| `gateway`           | 127.0.0.1:8000            |
+| Service             | Host ports                                    |
+| ------------------- | --------------------------------------------- |
+| `gateway`           | 127.0.0.1:8000                                |
 | `doc-ocr-worker`    | 127.0.0.1:8001 (HTTP), 127.0.0.1:50051 (gRPC) |
 | `asr-worker`        | 127.0.0.1:8002 (HTTP), 127.0.0.1:50052 (gRPC) |
-| `postgres`, `redis` | not published             |
+| `postgres`, `redis` | not published                                 |
 
 The loopback worker ports are published for local debugging and are **unauthenticated**; see [Security](security.md). `db/init.sql` runs only when the Postgres volume is **empty**; if you had an older volume, apply `migrations/*.sql` by hand ([Data stores](data-stores.md#when-the-schema-is-applied)). The ClickHouse metrics store is not part of Compose, so metrics are off.
 
@@ -101,24 +101,13 @@ remain supported. The unused Kafka alternative and aiokafka dependency are retir
 
 ## Create sample files
 
-The smoke test and load test expect two files in `fixtures/`, which is git-ignored and not shipped. This creates them (needs Pillow 10.1 or newer, tested with 10.3):
+Use [scripts/make_fixtures.py](../scripts/make_fixtures.py) with Pillow from the test environment. The generator requires a **new** output directory and refuses overwrite:
 
 ```bash
-mkdir -p fixtures
-python - <<'EOF'
-from PIL import Image, ImageDraw, ImageFont
-img = Image.new("RGB", (900, 200), "white")
-ImageDraw.Draw(img).text((30, 60), "HELLO MODELMESH 12345", fill="black",
-                         font=ImageFont.load_default(size=56))
-img.save("fixtures/sample_document.jpg")
-import wave
-with wave.open("fixtures/sample_audio.wav", "wb") as w:
-    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
-    w.writeframes(b"\x00\x00" * 16000 * 2)      # 2 s of silence
-EOF
+python scripts/make_fixtures.py --output fixtures
 ```
 
-The audio is silence, so ASR returns empty text: it tests the plumbing, not transcription quality. Use a short real speech `.wav` if you want to see a transcript.
+If `fixtures/` already exists, preserve it and generate into another new private directory; adjust manual client paths. Smoke and Artillery use root fixture paths, so inspect existing hashes instead of replacing them. The manifest records byte lengths, hashes, Pillow version and generator digest. Silence audio exercises the plumbing and does not establish transcript accuracy.
 
 ## Your first requests
 
@@ -145,12 +134,12 @@ sleep 3
 curl -s $BASE/v1/jobs/$JOB -H "Authorization: Bearer $API_KEY" | jq
 ```
 
-Expected shape of the finished job: `{"job_id": "…", "status": "success", "result": {"text": "HELLO MODELMESH 12345", "avg_confidence": …, "line_count": 1}}` (the exact text depends on OCR). Full contract: [API](api.md).
+Expected shape of the finished job: `{"job_id": "…", "status": "success", "result": {"text": "HELLO", "avg_confidence": …, "line_count": 1}}` (the exact text depends on OCR). Full contract: [API](api.md).
 
 ### The same over a WebSocket
 
 ```bash
-pip install websockets
+python -m pip check
 export BASE API_KEY
 python test_ws_client.py asr fixtures/sample_audio.wav
 python test_ws_client.py doc-ocr fixtures/sample_document.jpg
@@ -163,8 +152,11 @@ The client requires ready before sending one whole binary file, allows 70 second
 Registering, updating or disabling models needs an admin API key. There is **no API** to create one; promote a key in the database. With Compose:
 
 ```bash
-docker compose exec -T postgres psql -U user -d modelmesh -c \
-  "UPDATE api_keys SET is_admin = TRUE WHERE key_hash = encode(digest('$API_KEY','sha256'),'hex');"
+# KEY_ID is the nonsecret UUID from your owner key listing, not the raw key.
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U user -d modelmesh \
+  -v key_id="$KEY_ID" <<'SQL'
+UPDATE api_keys SET is_admin = TRUE WHERE id = :'key_id'::uuid RETURNING id;
+SQL
 ```
 
 Then `Authorization: Bearer $API_KEY` works on `POST/PATCH/DELETE /v1/models`. Keep admin keys out of shell history, shared logs and command-line arguments.
@@ -285,8 +277,7 @@ See [Testing](testing.md#running-the-tests). Reuse the isolated test environment
 
 ## Load test
 
-`load-test.yml` is an Artillery scenario (5, 20 then 100 requests per second against OCR, ASR and `GET /v1/models`). It reads API keys from `load-test-vars.csv`, which is git-ignored and was not exported; create it with a header `apiKey` and one key per row. With the default rate limit of 60 per minute per key, a run at these rates will mostly measure `429` responses unless the keys have high limits. The only recorded baseline measured gateway **enqueue** latency (p50 2 ms, p95 4 ms) for accepted requests, not end-to-end inference.
-
+Follow the guarded private-key/preflight and safe override commands in [Testing](testing.md#current-phase-11-procedure). Do not rotate keys to bypass quotas. The default load schedule is an overload workload, not a routine smoke test. The old root Artillery report accepted no inference; its aggregate timings cannot describe accepted enqueue or model latency.
 
 ## Direct input policies
 
@@ -298,10 +289,53 @@ starts true for old clients; migrate to first-frame authentication before settin
 it false. See [API](api.md#websocket-v1wsinfermodel_name) for closes, deadlines,
 full-file semantics and cancellation limits. No TLS layer is supplied.
 
-Rebuild the affected application images after source/configuration changes; keep
+Rebuild affected images after source/build-input changes; restart affected services for environment-only changes; keep
 compatible database containers, model files and build caches. This phase has no
 schema migration. Rollback switches matching prior images after direct requests
 finish and queued work is drained/reconciled; preserve volumes and credentials.
 Older socket clients remain compatible while the query switch is enabled, but
 older servers cannot accept first-frame-only credentials. Each worker still has
 separate HTTP, gRPC and consumer processes and can hold three model copies.
+
+## Tested environment versus prerequisites
+
+The retained CPU campaign records Windows host, Git Bash, Python 3.11.18, Docker Engine 29.10.2, Compose 5.8.1 and PostgreSQL 16.16 / Redis 7.4.12; exact packages/images are in [environment.json](evidence/environment.json). These are tested versions, not minimum supported versions. CI selects Python 3.11, PostgreSQL 16 and Redis 7 from [the workflow](../.github/workflows/tests.yml). There is no independently established minimum Docker/Compose version: the examples require modern Compose health waiting and BuildKit cache mounts. Optional Kubernetes requires kubectl/minikube compatible with the manifests; historical local versions are environment evidence, not a general support promise.
+
+A first installation creates images (if missing), containers, a network and named PostgreSQL/Redis volumes; init SQL applies to empty PostgreSQL only. Existing installations keep their volumes, credentials, image IDs and cached weights. Do not recreate an environment to make it appear fresh. Dependency-only pytest starts PostgreSQL and Redis through the dedicated helper and never builds model images. Safe shutdown is `docker compose stop`; volume deletion is a separate destructive operation, not a troubleshooting step.
+
+### ASR submission and bounded polling
+
+After the account/key commands above, submit audio using the same field:
+
+```bash
+JOB=$(curl --fail --silent -X POST "$BASE/v1/infer/asr?version=v1" \
+  -H "Authorization: Bearer $API_KEY" -F 'file=@fixtures/sample_audio.wav' | jq -er .job_id)
+for attempt in $(seq 1 180); do
+  STATE=$(curl --fail --silent "$BASE/v1/jobs/$JOB" -H "Authorization: Bearer $API_KEY") || break
+  printf '%s\n' "$STATE" | jq
+  STATUS=$(printf '%s' "$STATE" | jq -r .status)
+  case "$STATUS" in success|failed) break;; esac
+  sleep 1
+done
+```
+
+The loop is a human walkthrough, not a benchmark. On timeout, preserve the job ID and poll again; do not assume rejection. For retry-safe submission use a stable `Idempotency-Key` with identical bytes/model/pin, as shown in [API](api.md#retrying-a-rest-submission). An empty transcript is valid for silence.
+
+## Verification scope for these instructions
+
+The documentation verification used a detached Git-only clone for private configuration generation, Compose validation, deterministic fixture generation, dependency tests and real guarded smoke against the retained isolated services. Existing application images and weights were reused. The cold-build/new-cluster and destructive backup/restore branches are operator procedures inspected against source/manifests and historical evidence; they were not rerun merely for Markdown changes. No clean-builder timing or new Kubernetes runtime certification is claimed. On Windows, verify file ACLs separately: `chmod` through Python is not a complete Windows private-file ACL policy.
+## Restarting a retained isolated profile
+
+Use the existing private `MINIKUBE_HOME`, `KUBECONFIG`, profile, context and Kubernetes version recorded by that installation. Do not substitute the fresh-install paths above, reset the profile or create a replacement cluster to repair management access. First verify the intended profile and preserve PVC identities:
+
+```bash
+# PROFILE, CONTEXT and RETAINED_KUBERNETES_VERSION identify your existing installation.
+minikube -p "$PROFILE" status
+minikube -p "$PROFILE" start --kubernetes-version="$RETAINED_KUBERNETES_VERSION" \
+  --wait=all --wait-timeout=180s
+kubectl --context="$CONTEXT" -n modelmesh get pods,pvc
+# Check original PVC UIDs, workloads, readiness and real requests before use.
+minikube -p "$PROFILE" stop
+```
+
+These are operator templates, not a newly executed cluster test. A stopped profile can return a nonzero status; distinguish stopped resources from missing credentials. Repair access to the existing profile using the owner's private credential source. Preserve node/PVC identities and stored data, and stop the profile when verification is finished. No deletion or storage reset is part of this procedure.
