@@ -239,3 +239,33 @@ Each worker writes one ClickHouse row per finished job when `CLICKHOUSE_HOST` is
 
 The active path uses Redis, `queue_store.py` and the shared worker consumer/metric
 writer. The retired Kafka alternative is not provided.
+
+### Submission bindings
+
+Optional REST idempotency uses `inference:idempotency:<sha256>` hashes scoped
+by authenticated user and client key. Each stores the request fingerprint,
+original queued response and job ID. The job hash links its binding. The
+fingerprint distinguishes model names, explicit pins and unpinned selection,
+and hashes exact payload bytes; filename and multipart encoding do not matter.
+Raw client keys and upload contents are not logged.
+
+The gateway validates the bytes and checks replay before selecting a new
+canary. Admission atomically checks the binding again before allocating a
+payload, stream entry or capacity. Concurrent winners therefore return the
+same original metadata. A matching binding is returned before capacity checks;
+a mismatch is a 409. Definite admission refusal rolls back only its own writes
+and leaves no binding. After an ambiguous Redis reply, repeating the same
+key resolves the retained binding once the service is available.
+
+Active bindings have no TTL. Terminal cleanup sets the binding expiry to the
+same absolute time as the job's 7,200-second terminal retention, including
+failed/deadline outcomes. Subsequent cleanup never extends retention. An
+expired binding permits a new job. Replays consume normal per-key request
+quota, including those delayed by 429, but do not consume new queue capacity.
+This is submission idempotency, not exactly-once inference or Redis durability.
+
+For rollback, stop new submissions, drain and reconcile active and delayed
+jobs using the matching gateway/worker helper, and preserve retained bindings
+and results. A rolled-back gateway without idempotency support will create
+fresh jobs for retries; clients must stop automatic keyed retries during such
+a rollback. Do not delete live binding, payload or reservation keys manually.

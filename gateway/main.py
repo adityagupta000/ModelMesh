@@ -24,10 +24,10 @@ from auth import (
 )
 from rate_limit import check_rate_limit
 import registry
-from job_queue import enqueue_job, get_job_status as _get_job_status
+from job_queue import enqueue_job, enqueue_idempotent, replay_job, request_identity, get_job_status as _get_job_status
 from grpc_client import call_worker_grpc
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError, ResponseError
-from queue_store import QueueConfig, QueueError, QueueFull, CapacityRisk, UnknownOutcome, expected_redis_error, memory_headroom, sweep_expired
+from queue_store import QueueConfig, QueueError, QueueFull, CapacityRisk, UnknownOutcome, IdempotencyConflict, expected_redis_error, memory_headroom, sweep_expired
 from schemas import (
     UserCreate,
     LoginRequest,
@@ -117,6 +117,8 @@ def _jwt_dep():
 
 
 def _queue_http_error(exc):
+    if isinstance(exc, IdempotencyConflict):
+        return HTTPException(409, "Idempotency key is already bound to a different request")
     if isinstance(exc, UnknownOutcome):
         return HTTPException(503, "Job acceptance could not be confirmed; do not assume rejection")
     if isinstance(exc, QueueFull):
@@ -218,28 +220,52 @@ async def infer(
     file: UploadFile = File(...),
     version: str | None = None,
     key: ApiKeyRecord = Depends(verify_api_key),
+    idempotency_key: list[str] | None = Header(None),
 ):
     await _rate_limit(key)
 
-    if version is None:
-        # No version pinned by the caller — apply registry-driven canary routing.
-        model = await get_model_with_canary(database, model_name)
-    else:
-        # Caller explicitly pinned a version (e.g. ?version=v1) — always honor it,
-        # bypassing canary logic entirely. This is what lets some traffic stay
-        # deliberately on stable during a rollout.
-        model = await registry.get_model(database, model_name, version)
-
-    if not model:
-        raise HTTPException(404, "Unknown model")
-    if model.status != "active":
-        raise HTTPException(503, "Model is currently disabled")
-
+    identity = None
+    if idempotency_key is not None:
+        if (len(idempotency_key) != 1 or not 1 <= len(idempotency_key[0]) <= 128
+                or any(not 33 <= ord(char) <= 126 for char in idempotency_key[0])):
+            raise HTTPException(422, "Idempotency-Key must be one value of 1–128 visible ASCII characters")
     payload_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(payload_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Upload exceeds maximum allowed size")
+    if idempotency_key is not None:
+        identity = request_identity(key.user_id, idempotency_key[0], model_name, version, payload_bytes)
+        try:
+            replay = await replay_job(redis, identity)
+            if replay is not None:
+                return replay
+        except QueueError as exc:
+            raise _queue_http_error(exc) from None
 
     try:
+        if version is None:
+            # No version pinned by the caller — apply registry-driven canary routing.
+            model = await get_model_with_canary(database, model_name)
+        else:
+            # Explicit pins bypass canary selection.
+            model = await registry.get_model(database, model_name, version)
+
+        if not model:
+            raise HTTPException(404, "Unknown model")
+        if model.status != "active":
+            raise HTTPException(503, "Model is currently disabled")
+    except HTTPException:
+        if identity:
+            try:
+                replay = await replay_job(redis, identity)
+                if replay is not None:
+                    return replay
+            except QueueError as exc:
+                raise _queue_http_error(exc) from None
+        raise
+
+    try:
+        if identity:
+            return await enqueue_idempotent(redis, model, payload_bytes, key.id, key.user_id, identity)
         job_id = await enqueue_job(redis, model, payload_bytes, key.id, key.user_id)
     except QueueError as exc:
         raise _queue_http_error(exc) from None

@@ -35,6 +35,10 @@ class UnknownOutcome(QueueError):
     pass
 
 
+class IdempotencyConflict(QueueError):
+    pass
+
+
 def expected_redis_error(exc):
     return isinstance(exc, (ConnectionError, TimeoutError, OutOfMemoryError, NoPermissionError, ReadOnlyError)) or (
         isinstance(exc, ResponseError) and str(exc).startswith(
@@ -121,6 +125,14 @@ end
 """
 
 _ADMIT = _TYPES + r"""
+if ARGV[14] ~= '' then
+    if not compatible(KEYS[9], 'hash') then return {'RISK', 'invalid_binding_type'} end
+    local binding = redis.call('HMGET', KEYS[9], 'fingerprint', 'response')
+    if binding[1] then
+        if binding[1] ~= ARGV[14] then return {'CONFLICT'} end
+        return {'REPLAY', binding[2]}
+    end
+end
 local count_limit, ttl, budget, allowance = tonumber(ARGV[10]), tonumber(ARGV[9]), tonumber(ARGV[11]), tonumber(ARGV[12])
 if not count_limit or count_limit < 1 or count_limit % 1 ~= 0 or not ttl or ttl < 1 or ttl % 1 ~= 0
     or not budget or budget < 1 or not allowance or allowance < 1 or #ARGV[1] == 0 or #ARGV[3] == 0 then
@@ -145,11 +157,12 @@ local policy = string.match(info, '\r\nmaxmemory_policy:([^\r\n]+)')
 if not used or not limit or policy ~= 'noeviction' or (limit > 0 and budget > math.floor(limit * 0.8))
     or used + #ARGV[8] + allowance > budget then return {'RISK', 'memory_headroom'} end
 local deadline = now_ms() + ttl
-local payload_created, job_created, reserved, counted, entry = false, false, false, false, false
+local payload_created, job_created, reserved, counted, entry, bound = false, false, false, false, false, false
 local stream_created = kind(KEYS[5]) == 'none'
 local function rollback()
     local ok = true
     local function undo(...) if failed(redis.pcall(...)) then ok = false end end
+    if bound then undo('DEL', KEYS[9]) end
     if entry then undo('XDEL', KEYS[5], entry) end
     if stream_created and kind(KEYS[5]) == 'stream' and redis.call('XLEN', KEYS[5]) == 0 then undo('DEL', KEYS[5]) end
     if counted then
@@ -180,6 +193,13 @@ if failed(result) then return rollback() end
 entry = result
 result = redis.pcall('HSET', KEYS[1], 'entry', entry, 'starts', '0')
 if failed(result) then return rollback() end
+if ARGV[14] ~= '' then
+    result = redis.pcall('HSET', KEYS[1], 'idempotency', KEYS[9])
+    if failed(result) then return rollback() end
+    result = redis.pcall('HSET', KEYS[9], 'fingerprint', ARGV[14], 'response', ARGV[15], 'job_id', ARGV[1])
+    if failed(result) then return rollback() end
+    bound = true
+end
 return {'ACCEPTED', entry, tostring(deadline)}
 """
 
@@ -269,6 +289,10 @@ local ack = redis.pcall('XACK', KEYS[5], ARGV[4], ARGV[3])
 if failed(ack) and not string.find(ack.err, 'NOGROUP', 1, true) then return retry('ack_unavailable') end
 if failed(redis.pcall('XDEL', KEYS[5], ARGV[3])) then return retry('stream_cleanup_unavailable') end
 if failed(redis.pcall('PEXPIREAT', KEYS[1], tonumber(job[7]) + 7200000)) then return retry('retention_unavailable') end
+local binding = redis.call('HGET', KEYS[1], 'idempotency')
+if binding and redis.call('HGET', binding, 'job_id') == ARGV[1] then
+    if failed(redis.pcall('PEXPIREAT', binding, tonumber(job[7]) + 7200000)) then return retry('binding_retention_unavailable') end
+end
 if member then
     if job[10] ~= '1' then
         -- Preallocated checkpoint: a later ZREM failure must not decrement twice.
@@ -356,7 +380,7 @@ async def _eval(redis, script, keys, args, admission=False):
 
 def _check_reply(reply):
     code = text(reply[0])
-    errors = {"FULL": QueueFull, "RISK": CapacityRisk, "RETRY": ServiceUnavailable,
+    errors = {"CONFLICT": IdempotencyConflict, "FULL": QueueFull, "RISK": CapacityRisk, "RETRY": ServiceUnavailable,
               "REFUSED": ServiceUnavailable, "UNKNOWN": UnknownOutcome}
     if code in errors:
         cause = text(reply[1]) if len(reply) > 1 else code
@@ -364,18 +388,47 @@ def _check_reply(reply):
     return code
 
 
-async def admit_job(redis, job_id, owner, worker, model_id, model_name, model_version, api_key_id, payload, config=None):
+async def lookup_idempotency(redis, binding_key, fingerprint):
+    reply = await _eval(redis, _TYPES + r"""
+if not compatible(KEYS[1], 'hash') then return {'RISK', 'invalid_binding_type'} end
+local values = redis.call('HMGET', KEYS[1], 'fingerprint', 'response')
+if not values[1] then return {'MISSING'} end
+if values[1] ~= ARGV[1] then return {'CONFLICT'} end
+return {'REPLAY', values[2]}
+""", [binding_key], [fingerprint])
+    return json.loads(reply[1]) if _check_reply(reply) == 'REPLAY' else None
+
+
+async def admit_job(redis, job_id, owner, worker, model_id, model_name, model_version, api_key_id, payload, config=None,
+                    *, binding_key='', fingerprint='', response=None):
     config = config or QueueConfig.from_env()
     if not isinstance(payload, bytes):
         raise TypeError("queue payload must be bytes")
-    budget = await memory_headroom(redis, len(payload), config)
+    if binding_key:
+        replay = await lookup_idempotency(redis, binding_key, fingerprint)
+        if replay is not None:
+            return replay
+    try:
+        budget = await memory_headroom(redis, len(payload), config)
+    except QueueError:
+        if binding_key:
+            replay = await lookup_idempotency(redis, binding_key, fingerprint)
+            if replay is not None:
+                return replay
+        raise
     state = json.dumps({"job_id": job_id, "status": "queued", "model_name": model_name, "model_version": model_version})
     keys = _keys(job_id, worker)[:5] + [f"job:{job_id}:owner", f"job:{job_id}:status", f"result:{job_id}"]
+    if binding_key:
+        keys.append(binding_key)
     reply = await _eval(redis, _ADMIT, keys, [job_id, owner, worker, model_id, model_name, model_version, api_key_id,
-                        payload, config.payload_ttl_seconds * 1000, config.max_active_jobs, budget, METADATA_ALLOWANCE, state], admission=True)
-    if _check_reply(reply) != "ACCEPTED":
+                        payload, config.payload_ttl_seconds * 1000, config.max_active_jobs, budget, METADATA_ALLOWANCE, state,
+                        fingerprint, json.dumps(response)], admission=True)
+    code = _check_reply(reply)
+    if code == 'REPLAY':
+        return json.loads(reply[1])
+    if code != "ACCEPTED":
         raise RuntimeError("unexpected admission reply")
-    return text(reply[1])
+    return response if binding_key else text(reply[1])
 
 
 async def begin_job(redis, job_id, worker, entry, consumer, attempt):
