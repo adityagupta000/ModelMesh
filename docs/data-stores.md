@@ -115,53 +115,39 @@ WHERE key_hash = encode(digest('<the raw API key>', 'sha256'), 'hex');
 
 ## Redis
 
-One Redis instance serves the queue, the job state and the rate limiter. Gateway code uses a client with `decode_responses=True`; workers use `decode_responses=False` so payload bytes round-trip.
+One standalone Redis 7 instance stores queue lifecycle state, replay bindings and rate counters. Gateway and workers preserve binary responses. PostgreSQL remains the registry and credential store.
 
-### Keys
+### Persistent state
 
-| Key                           | Written by                             | Lifetime                                          | Content                                                                                                                                             |
-| ----------------------------- | -------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inference_jobs` (stream)     | Gateway; workers on retry              | Trimmed to about `STREAM_MAXLEN` (default 10,000) | One entry per job attempt: `job_id`, `model_id`, `model_name`, `model_version`, `worker_name`, `api_key_id`, `status`, and `retry_count` on retries |
-| `inference_jobs_dlq` (stream) | Workers                                | Trimmed to about 1,000                            | `job_id`, `reason`, `elapsed_ms`                                                                                                                    |
-| `payload:{job_id}`            | Gateway                                | `PAYLOAD_TTL_SECONDS` (default 3600)              | The uploaded bytes                                                                                                                                  |
-| `job:{job_id}:owner`          | Gateway                                | 7200 s (fixed)                                    | The owning **user** ID                                                                                                                              |
-| `job:{job_id}:status`         | Gateway (queued); workers (processing) | 3600 s (fixed); **deleted** when the job finishes | `{job_id, status, model_name, model_version}`                                                                                                       |
-| `result:{job_id}`             | Workers                                | 7200 s (fixed)                                    | `{job_id, status: success, result}` or `{job_id, status: failed, error}`                                                                            |
-| `rl:{api_key_id}`             | Gateway                                | 60 s window                                       | Integer request count                                                                                                                               |
+| Key/state | Purpose and lifetime |
+|---|---|
+| `inference_jobs:{worker}` | One live stream entry per accepted job; its owning consumer group and pending-entry list survive with Redis data. Terminal cleanup ACKs and deletes the entry. |
+| `job:{job_id}` | Owner, selected model/version, state, deadline, worker/entry, starts, attempt owner/token and heartbeat/lease metadata. Active until resolved; terminal metadata retained for 7,200 seconds from publication. |
+| `payload:{job_id}` | Binary payload, bounded by the admission deadline; removed during terminal cleanup. |
+| `inference:deadlines`, `inference:payload_bytes` | Active/resolving membership and exact reserved raw payload bytes, shared across workers. |
+| `inference:retry:{worker}` | Delayed retry scores; the same job remains pending. At most four reserved starts, including crash recovery. |
+| `inference_jobs_dlq` | Bounded recent failure diagnostics, approximately 1,000 entries. |
+| `inference:idempotency:*` | Owner-scoped digest/fingerprint/original response. Active bindings do not expire independently; terminal bindings share completion retention. Replay retains the original job and selected version. |
+| `rl:{key_id}`, `rl:user:{user_id}`, `rl:auth:*` | Per-key/account/auth fixed-window counters and expiration. Persistence does not extend their original expiry times. |
+| Legacy stream/results/owner/status keys | Retained compatibility data. Do not delete or reinterpret these during a persistence upgrade. Back up every Redis database, not only DB0. |
 
-Consumer groups are named `{WORKER_NAME}_group` (for example `doc-ocr-worker_group`). A group is created on first start with ID `0`, so a brand-new group reads the whole existing stream.
+Persistence stores bytes and queue ownership records; it does not preserve a native model call in progress. A recovered job can execute inference again. Conditional terminal publication and attempt ownership remain necessary; this is not exactly-once execution.
 
-### What actually remains after a job (verified)
+### Persistence policy and storage
 
-Measured with the OCR consumer logic against a real Redis, one 1 MB job:
+Compose retains `redisdata:/data`, enables `appendonly yes`, `appendfsync everysec`, and `maxmemory-policy noeviction`. `REDIS_MAXMEMORY` defaults to `512mb` and may be overridden in the private Compose environment. Application services wait for Redis's healthcheck. PING establishes availability, not durable writes or spare capacity.
 
-| After enqueue                                                            | After success                                                                                                                                               |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `payload` TTL 3600; `owner` TTL 7200; `status` TTL 3600; stream length 1 | `payload` **still present** (TTL 3600); `owner` present (7200); `status` **deleted**; `result` TTL 7200; stream entry **still there** (length 1, pending 0) |
+Kubernetes retains one Redis replica with `Recreate`, a `redisdata` ReadWriteOnce PVC mounted at `/data`, AOF/everysec/noeviction, and bounded readiness checks. Apply the PVC before Redis. Its existing `200mb` Redis maximum and `256Mi` container limit remain unchanged. The local PVC requests 1Gi; sizing assumptions and observed pressure results are in [Operations](operations.md#redis-persistence-and-safe-upgrades). Do not run two writers on the data path.
 
-So:
+The default RDB snapshot rules remain enabled alongside AOF. Redis 7 uses a multipart AOF directory and manifest; preserve the whole directory. With AOF enabled, startup loads its AOF state. Simply adding the startup flag to an existing RDB-only deployment can load empty AOF state instead of the existing snapshot. Follow the verified backup, separate-volume restore and live-transition procedure before persisting the startup configuration.
 
-- A finished job's payload occupies Redis for up to an hour. Acknowledging a stream entry does not delete it; only `MAXLEN` trimming does.
-- A job that fails after all retries leaves **four** stream entries (the original plus one per retry), each acknowledged, plus one DLQ entry and one `result` key.
-- Everything about a job disappears after about one to two hours; polling afterwards returns `404`.
+### Memory and durability boundaries
 
-### Memory limits and what a full Redis looks like (verified)
+Admission is bounded by job count, raw bytes plus provisional metadata, and measured Redis memory. Its default memory budget is at most 80% of the effective `maxmemory`; an explicit `QUEUE_MEMORY_BUDGET_BYTES` can only lower it. Thus the proposed 512mb policy does not offer 512MiB of payload capacity. The Kubernetes 200mb policy yields an admission ceiling of 160MiB before other usage. The reserve was tested for bounded terminal writes and AOF rewrite; it does not cover every result, client buffer, fork/COW pattern or external writer.
 
-The Kubernetes Redis runs with `--maxmemory 200mb --maxmemory-policy noeviction` and **no volume**. With those settings (Redis 7.0.15), sending maximum-size (10 MiB) uploads back to back:
+AOF everysec can lose recent acknowledged writes under some failures. The nominal interval is not a universal strict loss bound. A successful graceful restart or process-kill sample does not simulate host OS failure, power loss, disk failure, volume deletion or data corruption. This single-node example provides neither high availability nor a guaranteed RPO/RTO. AOF is not a backup.
 
-- the first **15** succeeded;
-- the **16th returned HTTP 500 "Internal Server Error"**: Redis refused the write and the gateway does not catch the error;
-- `/ready` still returned **200** because the readiness check only runs `PING`.
-
-Memory use at that point was about 181 MB. Smaller uploads fit in proportion. Because payloads linger for an hour, this limit is reachable by a single client sending large files. Restarting the Redis pod empties the queue, results and payloads.
-
-### Stream trimming
-
-`XADD ... MAXLEN ~ N` is approximate. A test with `STREAM_MAXLEN=100` ended with 116 entries (reported in the Phase 9 completion report). Trimming can also remove **unread** entries if a worker falls more than `STREAM_MAXLEN` behind; the consumer logs a warning when the stream passes 80% of the limit.
-
-### Persistence
-
-Compose keeps a `redisdata` volume. Kubernetes has none. Jobs in flight are not durable in Kubernetes by design of the manifests.
+Inspect actual settings with `CONFIG GET appendonly appendfsync save maxmemory maxmemory-policy dir` and `INFO persistence`, rather than relying only on YAML. Check write/rewrite status, rewrite progress, delayed fsyncs, disk space and memory. [Operations](operations.md#redis-persistence-and-safe-upgrades) describes recovery, backups and safe rollback.
 
 ## ClickHouse
 
@@ -203,7 +189,7 @@ Per-process back-off state means each worker process decides independently.
 
 ### Deploying it (Kubernetes only)
 
-The manifests start the server and a Service but **do not apply the DDL and do not mount a volume**. Apply the table by hand after the pod is available:
+The manifests mount the SQL ConfigMap into the initialization directory, but provide no persistent ClickHouse data volume. Deployment availability and even SELECT 1 can precede completion of initialization; verify SHOW CREATE TABLE and a dummy insert/query before relying on metrics. The init SQL can also be applied explicitly once the final server is ready:
 
 ```bash
 kubectl exec -i -n modelmesh deployment/clickhouse -- clickhouse-client --multiquery < clickhouse/init.sql

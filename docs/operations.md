@@ -61,7 +61,7 @@ Admission/deadline configuration belongs to the gateway. Obsolete worker payload
 
 ## Resource sizing
 
-### Reported memory (Docker Compose, Phase 9 report)
+### Historical reported memory (pre-plan archive)
 
 Measured by the project author with `docker stats` after smoke runs. Small synthetic inputs only; **not** a large-document or load result.
 
@@ -88,7 +88,7 @@ Each worker loads its model in three processes ([Architecture](architecture.md#w
 
 Recorded on minikube: the OCR container's cgroup peak was **2,503 MiB**; limits of 1.5 GiB and 2 GiB each caused out-of-memory kills at start-up, so the limit is 3 GiB. Probes: gateway liveness `/health` (5 s initial, 10 s period) and readiness `/ready` (3 s, 5 s); workers readiness `/health` (30 s, 10 s) and liveness `/health` (60 s, 20 s, three failures).
 
-Redis at 200 MB with no eviction is easy to fill with large uploads (see [Data stores](data-stores.md#memory-limits-and-what-a-full-redis-looks-like-verified)). Size it for `MAX_UPLOAD_BYTES` times the number of uploads you expect inside one `PAYLOAD_TTL_SECONDS`.
+Redis at 200 MB with no eviction is easy to fill with large uploads (see [Data stores](data-stores.md#memory-and-durability-boundaries)). Account for payloads, metadata, retained results, client buffers, AOF rewrite/COW and disk headroom; the nominal limit is not usable payload capacity.
 
 ## Monitoring
 
@@ -142,7 +142,7 @@ Use the queries in [Data stores](data-stores.md#useful-queries). There is no Pro
 | Rotate `JWT_SECRET`    | Restart the gateway with the new value. Existing JWTs stop working; API keys are unaffected                                                                                                         |
 | Revoke an API key      | `UPDATE api_keys SET revoked = TRUE WHERE …` in SQL (no API)                                                                                                                                        |
 | Grant admin            | SQL, see [Getting started](getting-started.md#becoming-an-admin)                                                                                                                                    |
-| Back up                | Postgres only (users, keys, registry). Redis contents are transient and not durable in Kubernetes                                                                                                   |
+| Back up                | Postgres (users, keys, registry); also back up Redis consistently and test a separate restore; see the safe upgrade procedure below                                                                                                   |
 
 Deployment and rollback require a quiesced drain and exact accepted-ID/pending
 reconciliation, not a rolling mix of queue versions. Follow
@@ -246,4 +246,68 @@ flowchart TD
 | Gateway cannot import `inference_pb2`                                | The protobuf stubs were not generated. All three images build bindings from `inference.proto`; startup does not compile them                                                       |
 | Tests leave rows behind                                              | Expected; use a scratch database ([Testing](testing.md#test-hygiene))                                                                                                                          |
 | Data disappeared after `docker compose down -v`                      | `-v` deletes the Postgres and Redis volumes. Recreate users, keys and models                                                                                                                   |
-| Redis restart lost jobs on Kubernetes                                | Redis has no volume there; this is expected                                                                                                                                                    |
+| Redis restart lost jobs on Kubernetes                                | Check the PVC identity, effective AOF policy, write/rewrite status and recovery evidence; recent acknowledged writes can still be lost                                                                                                                                                    |
+
+
+## Redis persistence and safe upgrades
+
+Compose uses Redis 7, AOF, `appendfsync everysec`, `noeviction`, the existing named `/data` volume, and `REDIS_MAXMEMORY=512mb` as a configurable development default. A private environment override changes the Compose limit; it does not resize Kubernetes. Keep gateway admission beneath the actual limit. Its 80% ceiling and provisional metadata allowance are safeguards, not exact allocator accounting. Redis healthchecks and Kubernetes readiness use bounded PING checks; they do not prove durable storage or write headroom.
+
+Kubernetes keeps the existing Redis 200mb maximum and 256Mi container limit. The single replica uses Recreate and one RWO `redisdata` claim. A 1Gi local claim was chosen for this bounded development workload: three 200MiB generation/snapshot allowances consume 600MiB, leaving 424MiB for metadata and additional headroom. This is a conservative planning calculation, not a bound on AOF growth. The measured 200mb pressure fixture used 507 acknowledged 256KiB filler SETs; its sampled AOF size before the explicit rewrite was 65,030,587 bytes and 1,526,144 bytes afterward. Automatic rewrites also occurred. Repeated writes, incompressible data, rewrite overlap and a full disk can require a larger claim; monitor actual disk use and retain backups elsewhere.
+
+Separate bounded pressure fixtures tested Compose 512mb with a 768Mi test-container cap and Kubernetes 200mb with its actual 256Mi cap. At observed `used_memory` 429,569,992 and 168,021,904 bytes respectively, new admission was refused without a leaked job. A previously accepted job published a 4KiB result and released capacity, and AOF rewrite succeeded. Neither fixture recorded an OOM kill. These synthetic cases do not establish universal memory capacity or persistence overhead.
+
+Worker startup probes use the existing HTTP health endpoints, every five seconds with a 300-second startup window; readiness and liveness begin only after startup succeeds. Requests and limits are unchanged. In the isolated test, a 4GiB node hit its memory limit and stalled API watches without a recorded OOM kill. Raising only that node to 5GiB allowed the real worker rollouts. This is a local sizing observation, not a minimum-memory guarantee; account separately for control-plane, ClickHouse and other retained stacks. Health of the HTTP process alone does not prove consumer or gRPC health; the verification also inspected all three process roles and ran real jobs.
+
+### Existing RDB-only installations
+
+Never activate the new startup flags by simply recreating a populated RDB-only container. Do not delete its volume to make startup work.
+
+1. Stop admissions and quiesce/drain or reconcile queued, delayed and pending work. Record exact IDs, ownership, reservations and retention. Preserve all Redis databases and existing credentials.
+2. Verify the exact instance, volume and `/data` directory. Create a completed RDB snapshot with `SAVE` during an approved maintenance pause, or a completed `BGSAVE`; verify persistence status. Copy the completed snapshot to a protected backup location and record its checksum.
+3. Restore that backup to a new, separate volume on an isolated Redis 7 instance. Verify logical types/values, stream entries/groups/pending work, owner/state, bindings, byte accounting and absolute expirations. Hash-table serialization order can change, so a DUMP checksum alone is not a logical-state comparison. Never attach two servers to the original directory.
+4. While the original Redis is still running with its original data, issue `CONFIG SET appendfsync everysec`, then `CONFIG SET appendonly yes`. Wait for the initial AOF rewrite to complete; require AOF enabled, successful write/rewrite status and data equality. Investigate any failure before proceeding.
+5. Only after those checks, persist the AOF startup policy in the deployment configuration. Recreate the intended isolated service on the same original volume and verify effective configuration, exact recovered state and application readiness. `CONFIG REWRITE` is appropriate only when Redis actually started with a writable configuration file; it cannot persist a Docker command line.
+
+This sequence was verified on disposable data, including restore to another volume before live conversion and 25 logical keys preserved after loading the persisted policy. The retained isolated test/smoke fixtures were separately backed up, restored elsewhere and compared before their live conversion. No migration was run against normal owner application data. Existing ephemeral Kubernetes Redis requires a quiesced export/restore or drained migration before replacement; merely adding a PVC cannot recover old ephemeral contents.
+
+### Verification and recovery
+
+Use `CONFIG GET` and `INFO` on the intended instance:
+
+```bash
+docker compose exec -T redis redis-cli CONFIG GET appendonly appendfsync save maxmemory maxmemory-policy dir
+docker compose exec -T redis redis-cli INFO persistence
+docker compose exec -T redis redis-cli INFO memory
+kubectl --context=modelmesh-p10 -n modelmesh get pvc redisdata
+kubectl --context=modelmesh-p10 -n modelmesh exec deployment/redis -- redis-cli INFO persistence
+```
+
+Check `aof_last_write_status`, `aof_last_bgrewrite_status`, rewrite progress, `aof_pending_bio_fsync`, `aof_delayed_fsync`, free space and memory. Preserve Redis 7's whole multipart AOF directory and manifest for an AOF backup, coordinated with rewrite; copying a random active incremental file is not a consistent backup. Retain versioned backups on separate storage and test restores. Never repair corruption or delete a volume without an operator-approved recovery plan.
+
+The guarded helper requires an empty experiment DB numbered 3-15, an output directory outside the checkout, and ownership-verified P10 resources. Docker mode additionally requires exact project/volume/network/loopback/run-ID agreement; Kubernetes mode accepts only the isolated `modelmesh-p10` context and P10-labelled `modelmesh` namespace. It refuses unrelated contexts and retained test/smoke projects before operations. It never flushes data. Use the existing Python test environment (`MODEL_MESH_PYTHON` can select its interpreter):
+
+```bash
+bash scripts/verify_persistence.sh --project modelmesh-p10-demo   --container modelmesh-p10-demo-redis --redis-url redis://127.0.0.1:16410/3   --operation restart --output "$HOME/modelmesh-evidence/persistence-run-1"
+```
+
+Create only a new dedicated fixture: label container, volume and network with `modelmesh.phase=P10`, `modelmesh.purpose=persistence-verification` and `com.docker.compose.project=modelmesh-p10-demo`; name its volume `modelmesh-p10-demo_redisdata`, its network `modelmesh-p10-demo_default`, and mount only that volume at `/data`. Use a fixed free loopback port, Redis 7 AOF/everysec/noeviction and a bounded memory limit. Never relabel an existing instance to bypass the guard. `--operation recreate` retains this fixture's volume; `abrupt` deliberately omits the sync-interval wait and is a process-failure observation, not a power-loss test. Kubernetes `pod-replace` retains and verifies the PVC UID, stops/resumes its workers, and manages its own loopback port-forward.
+
+The fixture saves success/failure results, pending and delayed work, start counters, ownership, idempotency bindings and TTLs. It compares exact acknowledged/recovered job ID sets and stream/group state, then resumes real Consumer logic with explicitly deterministic inference and verifies terminal outcomes and released reservations. Real OCR/ASR inference is tested separately. Everysec may still lose recent acknowledged writes; the nominal interval is not a universal strict upper bound. AOF is not a backup, and a single Redis/PVC provides no high availability or guaranteed RPO/RTO.
+
+### Observed isolated verification
+
+The final helper cases each admitted seven known jobs (two saved terminal outcomes and five active jobs). Exact recovered IDs, payload hashes, group/pending state, retry scores, bindings and reservations matched before and after. Each case then resolved to six successes and the one saved failure, with zero active/pending/delayed work and zero reserved payload bytes. Inference in this helper is explicitly a deterministic stub.
+
+| Operation | Recovered / acknowledged jobs | Missing / unexpected | Observed restart-to-readable time |
+|---|---:|---:|---:|
+| Graceful Docker restart | 7 / 7 | 0 / 0 | 1.444 seconds |
+| Container recreation, same volume | 7 / 7 | 0 / 0 | 2.122 seconds |
+| Abrupt process kill, same volume | 7 / 7 | 0 / 0 | 1.370 seconds |
+| Kubernetes pod replacement, same PVC UID | 7 / 7 | 0 / 0 | 3.289 seconds |
+
+These are single correctness observations, not latency benchmarks or durability guarantees. The abrupt case omitted the sync wait; the last write acknowledgement preceded the stop command by 0.796 seconds, including inspection overhead. It did not simulate host, power or disk failure. The original disposable RDB-only abrupt case recovered zero of ten recently acknowledged jobs; its separate graceful case recovered ten of ten. Final samples and disclosures of failed harness trials were retained in private verification evidence. The first preliminary RDB harness did not save its acknowledged-ID manifest and is excluded from exact reconciliation.
+
+Separate real cluster jobs completed OCR and ASR successfully, and their results and owners remained intact after the Redis pod replacement. ClickHouse SHOW CREATE, a dummy insert/query and actual metric rows from both workers were verified. An OCR job also succeeded while ClickHouse was scaled to zero. After its ephemeral replacement the outage job had no metric row and earlier metric rows were gone; this demonstrates the example's optional metrics and lack of durable ClickHouse storage, not a reliable metric-delivery guarantee.
+
+For software rollback, quiesce admissions and reconcile work before changing applications. Prefer retaining compatible AOF/noeviction/storage protection while rolling back app code. To return deliberately to RDB-only operation, first take and test a current snapshot/export on separate storage and coordinate the configuration transition; never point old flags at an unverified stale snapshot. Keep the claim and all result/replay data. Do not use `down -v`, prune volumes, manually ACK pending entries or decrement counters as recovery steps.

@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redisdata
+  namespace: modelmesh
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      # Local bounded-workload sizing and rewrite headroom: docs/operations.md.
+      storage: 1Gi

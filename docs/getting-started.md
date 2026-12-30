@@ -17,6 +17,8 @@ From a fresh clone to a first inference, with Docker Compose (the main path) or 
 
 ## Run with Docker Compose
 
+For an existing RDB-only Redis volume, first follow the [verified backup, separate restore and live AOF transition](operations.md#existing-rdb-only-installations). Do not recreate it with changed AOF flags or delete its data.
+
 For a new local installation, create private configuration without printing values:
 
 ```bash
@@ -200,7 +202,7 @@ signals. Cleanup failure makes the run fail; raw client output is withheld.
 
 ## Run on Kubernetes (minikube)
 
-These manifests are written for a local minikube. They have no Ingress, TLS, autoscaling or persistent Redis, and require privately provisioned Secrets.
+These manifests target an isolated local minikube profile and trusted local networking. They provide one persistent Redis replica, not high availability. There is no Ingress, TLS, autoscaling or durable ClickHouse. Existing ephemeral Redis data must be drained or backed up/restored before adopting the claim.
 
 Create private input files without printing values, once for a fresh installation (for an existing PVC use its current credentials or a planned rotation):
 
@@ -225,46 +227,57 @@ PY
 ```
 
 ```bash
-minikube start --cpus=2 --memory=4096
-minikube addons enable metrics-server
+# Keep credentials/context state private and separate from sanitized evidence.
+export MINIKUBE_HOME="$HOME/.config/modelmesh-local-k8s"
+export KUBECONFIG="$MINIKUBE_HOME/kubeconfig"
+mkdir -p "$MINIKUBE_HOME"
+# Reserve this profile for the isolated example; do not reuse an unrelated profile.
+minikube start -p modelmesh-p10 --driver=docker --cpus=4 --memory=5120 --keep-context
 
-# Build the three images inside minikube's Docker
-eval $(minikube docker-env)
+# Only if matching current images are missing, build once with ordinary caches.
+# Do not switch Docker contexts or rebuild already verified images.
 docker build -t modelmesh-gateway:latest -f gateway/Dockerfile .
 docker build -t modelmesh-doc-ocr:latest -f workers/doc_ocr/Dockerfile .
-docker build -t modelmesh-asr:latest     -f workers/asr/Dockerfile .
+docker build -t modelmesh-asr:latest -f workers/asr/Dockerfile .
+# Existing Compose images may instead be tagged to these same local names.
+minikube -p modelmesh-p10 image load modelmesh-gateway:latest modelmesh-doc-ocr:latest modelmesh-asr:latest
 
-# Apply, in this order
-kubectl apply -f k8s/namespace.yaml
-# Provision Secrets from private files before applying services.
-kubectl create secret generic db-secret -n modelmesh \
+kubectl --context=modelmesh-p10 apply -f k8s/namespace.yaml
+kubectl --context=modelmesh-p10 label namespace modelmesh modelmesh.phase=P10 --overwrite
+kubectl --context=modelmesh-p10 create secret generic db-secret -n modelmesh \
   --from-file=url="$HOME/.config/modelmesh-k8s/url" \
   --from-file=postgres-password="$HOME/.config/modelmesh-k8s/postgres-password"
-kubectl create secret generic jwt-secret -n modelmesh \
+kubectl --context=modelmesh-p10 create secret generic jwt-secret -n modelmesh \
   --from-file=secret="$HOME/.config/modelmesh-k8s/secret"
-kubectl apply -f k8s/redis/
-kubectl apply -f k8s/postgres/
-kubectl apply -f k8s/gateway/deployment.yaml -f k8s/gateway/service.yaml
-kubectl apply -f k8s/clickhouse/
-kubectl wait --for=condition=available deployment/clickhouse -n modelmesh --timeout=180s
-kubectl exec -i -n modelmesh deployment/clickhouse -- clickhouse-client --multiquery < clickhouse/init.sql
-kubectl apply -f k8s/workers/
-
-kubectl get pods -n modelmesh
-kubectl port-forward -n modelmesh svc/gateway 8000:8000
+# Apply the claim first; Redis uses Recreate and one RWO data path.
+kubectl --context=modelmesh-p10 apply -f k8s/redis/pvc.yaml
+kubectl --context=modelmesh-p10 apply -f k8s/redis/service.yaml -f k8s/redis/deployment.yaml
+kubectl --context=modelmesh-p10 apply -f k8s/postgres/
+kubectl --context=modelmesh-p10 apply -f k8s/gateway/deployment.yaml -f k8s/gateway/service.yaml
+kubectl --context=modelmesh-p10 apply -f k8s/clickhouse/
+kubectl --context=modelmesh-p10 apply -f k8s/workers/
+kubectl --context=modelmesh-p10 -n modelmesh rollout status deployment/redis --timeout=180s
+kubectl --context=modelmesh-p10 -n modelmesh rollout status deployment/doc-ocr-worker --timeout=360s
+kubectl --context=modelmesh-p10 -n modelmesh rollout status deployment/asr-worker --timeout=360s
+kubectl --context=modelmesh-p10 -n modelmesh get pods,pvc
+kubectl --context=modelmesh-p10 -n modelmesh exec deployment/redis -- redis-cli CONFIG GET appendonly appendfsync maxmemory maxmemory-policy dir
+kubectl --context=modelmesh-p10 -n modelmesh exec deployment/redis -- redis-cli INFO persistence
+# Verify the actual table after initialization; deployment availability is insufficient.
+kubectl --context=modelmesh-p10 -n modelmesh exec deployment/clickhouse -- clickhouse-client --query 'SHOW CREATE TABLE request_metrics'
+kubectl --context=modelmesh-p10 -n modelmesh port-forward svc/gateway 8000:8000 --address=127.0.0.1
 ```
 
 Notes:
 
 - `db-secret` must contain `url` (gateway DATABASE_URL) and `postgres-password` (PostgreSQL role password); `jwt-secret` must contain `secret` (gateway JWT_SECRET), all in namespace `modelmesh`. Private copies at `k8s/secrets.yaml` and `k8s/gateway/jwt-secret.yaml` are ignored and must not be reapplied accidentally. The commands above avoid those files and never place values in argv.
 
-- The images use `imagePullPolicy: Never`, so `eval $(minikube docker-env)` must be run **before** building.
-- Minikube was started with `--memory=4096` in the instructions but reported about 7.58 GiB allocatable, so that figure is not a verified 4 GiB limit. The OCR pod needed a 3 GiB limit after 1.5 GiB and 2 GiB were each OOM-killed at start-up.
-- The Postgres PVC is 1 Gi on minikube's host path. Redis and ClickHouse have **no** volume.
+- Application images use `imagePullPolicy: Never`; load the actual current images into this exact profile. Tagging an existing verified image does not rebuild it or switch weights.
+- The current isolated verification measured 4GiB node-limit saturation and API stalls. A 5GiB effective node limit allowed rollout with unchanged worker resource limits. Budget additional host/backend memory for other stacks; this is not a universal sizing guarantee. Startup probes separate up to 300 seconds of model initialization from liveness.
+- PostgreSQL and Redis each request a 1Gi local claim. Redis pod replacement retains its claim; deleting the profile, PVC or underlying node storage can still destroy data. ClickHouse has no persistent data volume.
 - The first worker pods take a while: readiness probes begin after 30 s, and model loading is slow on 2 CPUs.
-- Admin promotion on Kubernetes uses `kubectl exec` into the Postgres pod with the same SQL as above.
+- Admin promotion on Kubernetes uses `kubectl --context=modelmesh-p10 exec` into the Postgres pod with the same SQL as above.
 
-Scale a worker with `kubectl scale deployment doc-ocr-worker -n modelmesh --replicas=3`; replicas share the consumer group.
+Scale a worker with `kubectl --context=modelmesh-p10 scale deployment doc-ocr-worker -n modelmesh --replicas=3`; replicas share the consumer group.
 
 ## Run the tests
 
