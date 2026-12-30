@@ -11,6 +11,7 @@ from queue_store import (admit_job, begin_job, finish_job, read_job, expire_job,
                          PAYLOAD_BYTES, stream_key, group_name, DLQ)
 import queue_store
 from queue_store import ServiceUnavailable, UnknownOutcome, sweep_expired, memory_headroom
+from queue_store import schedule_retry, retry_key
 from redis.asyncio import Redis
 from redis.exceptions import OutOfMemoryError, ConnectionError
 
@@ -47,10 +48,9 @@ async def claim(redis, job_id, entry, worker="doc-ocr-worker", consumer="test-co
         await redis.xgroup_create(stream, group, id="0")
     messages = await redis.xreadgroup(group, consumer, {stream: ">"}, count=1)
     assert messages[0][1][0][0].decode() == entry
-    token = str(uuid.uuid4())
-    active = await begin_job(redis, job_id, worker, entry, consumer, token)
+    active = await begin_job(redis, job_id, worker, entry, consumer, "")
     assert active is not None
-    return consumer, token, active
+    return consumer, str(active["attempt"]), active
 
 
 async def overdue(redis, job_id):
@@ -247,8 +247,9 @@ async def test_reclaimed_attempt_supersedes_old_attempt(redis_client):
     job, entry = await admit(redis_client)
     consumer, token, _ = await claim(redis_client, job, entry)
     await redis_client.xclaim(stream_key("doc-ocr-worker"), group_name("doc-ocr-worker"), "replacement", 0, [entry])
-    newer = str(uuid.uuid4())
-    assert await begin_job(redis_client, job, "doc-ocr-worker", entry, "replacement", newer)
+    active = await begin_job(redis_client, job, "doc-ocr-worker", entry, "replacement", "")
+    assert active
+    newer = str(active["attempt"])
     assert (await finish_job(redis_client, job, "doc-ocr-worker", entry, consumer, token, result={}))[0] is False
     assert (await finish_job(redis_client, job, "doc-ocr-worker", entry, "replacement", newer, result={"text": "new"}))[0]
     assert (await read_job(redis_client, job, "owner"))["result"] == {"text": "new"}
@@ -470,3 +471,15 @@ async def test_binary_payload_survives_begin_and_finish(redis_client, payload):
     assert won and state["result"] == {"bytes": len(payload)}
     await assert_capacity(redis_client, 0, 0)
     assert await redis_client.get(f"payload:{job}") is None
+
+
+async def test_scheduled_attempt_cannot_publish_before_due(redis_client):
+    job, entry = await admit(redis_client)
+    consumer, token, _ = await claim(redis_client, job, entry)
+    due = await schedule_retry(redis_client, job, "doc-ocr-worker", entry, consumer, token)
+    assert due and await redis_client.zscore(retry_key("doc-ocr-worker"), entry) == due
+    won, state = await finish_job(redis_client, job, "doc-ocr-worker", entry, consumer, token,
+                                  result={"stale": True})
+    assert not won and state is None
+    assert (await read_job(redis_client, job, "owner"))["status"] == "processing"
+    await assert_capacity(redis_client, 1, 7)
