@@ -41,7 +41,11 @@ async def test_account_quota_shared_between_rest_and_websocket(client, db, redis
         def __init__(self): self.sent = []
         async def accept(self): pass
         async def send_json(self, value): self.sent.append(value)
-        async def receive_bytes(self): return b'payload'
+        async def receive(self):
+            if getattr(self, 'uploaded', False):
+                await asyncio.Event().wait()
+            self.uploaded = True
+            return {'type': 'websocket.receive', 'bytes': b'payload'}
         async def close(self, **kwargs): pass
     monkeypatch.setattr(main, 'route_request', AsyncMock(return_value={'text': 'stub'}))
     socket = Socket()
@@ -54,7 +58,7 @@ async def test_account_quota_shared_between_rest_and_websocket(client, db, redis
     monkeypatch.setattr(main, 'check_rate_limit', AsyncMock(side_effect=ConnectionError('private')))
     failed = Socket()
     await main.ws_infer(failed, 'doc-ocr')
-    assert failed.sent == [{'error': '503: Queue service unavailable'}]
+    assert failed.sent == [{'error': 'Inference service unavailable'}]
 
 
 class _StubResponse:
@@ -82,24 +86,17 @@ class _StubAsyncClient:
 
 @pytest.mark.parametrize("model_name", ["doc-ocr", "asr", "custom-model"])
 async def test_route_request_uses_octet_stream(monkeypatch, model_name):
-    clients = []
-
-    class RecordingAsyncClient(_StubAsyncClient):
-        def __init__(self, timeout):
-            super().__init__(timeout)
-            clients.append(self)
-
-    monkeypatch.setattr(main.httpx, "AsyncClient", RecordingAsyncClient)
-
+    worker_client = _StubAsyncClient(timeout=30.0)
+    monkeypatch.setattr(main.httpx, 'AsyncClient', lambda **kwargs: pytest.fail('per-request client created'))
     result = await main.route_request(
-        "http://worker/infer",
-        "http",
-        b"payload",
-        model_name=model_name,
+        'http://worker/infer', 'http', b'payload', model_name=model_name, client=worker_client,
     )
+    again = await main.route_request(
+        'http://worker/infer', 'http', b'payload', model_name=model_name, client=worker_client,
+    )
+    assert result == again == {'ok': True}
+    assert worker_client.files['file'][2] == 'application/octet-stream'
 
-    assert result == {"ok": True}
-    assert clients[-1].files["file"][2] == "application/octet-stream"
 
 
 async def test_rate_limit_is_atomic_and_ttl_bounded(redis_client):
@@ -343,8 +340,8 @@ async def test_websocket_http_path_closes_on_oversized_payload(monkeypatch):
         async def send_json(self, message):
             pass
 
-        async def receive_bytes(self):
-            return b"x" * 17
+        async def receive(self):
+            return {"type": "websocket.receive", "bytes": b"x" * 17}
 
         async def close(self, code):
             self.close_code = code
@@ -506,3 +503,42 @@ async def test_invalid_queue_config_rejects_startup_before_connecting(monkeypatc
         async with main.lifespan(main.app):
             raise AssertionError("invalid config must not start")
     connect.assert_not_awaited()
+
+async def test_lifetime_http_client_reused_closed_once_and_no_redirects(monkeypatch):
+    from fastapi import FastAPI
+    clients=[]
+    def factory(**kwargs):
+        assert kwargs=={'timeout':30.0,'follow_redirects':False}
+        client=SimpleNamespace(post=AsyncMock(return_value=_StubResponse()),aclose=AsyncMock())
+        clients.append(client);return client
+    monkeypatch.setattr(main.httpx,'AsyncClient',factory)
+    monkeypatch.setattr(main,'connect',AsyncMock())
+    monkeypatch.setattr(main,'disconnect',AsyncMock())
+    async def expiry(client):await asyncio.Event().wait()
+    monkeypatch.setattr(main,'expiry_loop',expiry)
+    application=FastAPI()
+    async with main.lifespan(application):
+        client=application.state.http_client
+        assert await main.route_request('http://private/infer','http',b'a',client=client)=={'ok':True}
+        assert await main.route_request('http://private/infer','http',b'b',client=client)=={'ok':True}
+        client.aclose.assert_not_awaited()
+    assert len(clients)==1
+    assert clients[0].post.await_count==2
+    clients[0].aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize('failure,status', [('timeout',504),('connect',503),('invalid',502),('input',400),('large',413),('server',502),('redirect',502)])
+async def test_http_worker_errors_never_expose_details(failure,status):
+    import httpx
+    request=httpx.Request('POST','http://private:8001/infer')
+    if failure=='timeout':error=httpx.ReadTimeout('PRIVATE',request=request)
+    elif failure=='connect':error=httpx.ConnectError('PRIVATE',request=request)
+    elif failure=='invalid':error=ValueError('PRIVATE')
+    else:
+        code={'input':400,'large':413,'server':500,'redirect':307}[failure]
+        response=httpx.Response(code,request=request)
+        error=httpx.HTTPStatusError('PRIVATE',request=request,response=response)
+    client=SimpleNamespace(post=AsyncMock(side_effect=error))
+    with pytest.raises(main.HTTPException) as result:await main.route_request(str(request.url),'http',b'input',client=client)
+    assert result.value.status_code==status
+    assert all(item not in result.value.detail for item in ['PRIVATE','http://','private:'])
