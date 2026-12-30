@@ -246,3 +246,36 @@ Per API key, a **fixed 60-second window** that starts at the key's first request
 - An unauthenticated caller can reach `/docs`, `/openapi.json` and register accounts.
 
 Queue key layout, retry/deadline semantics and coordinated cutover/rollback are in [Queue and workers](queue-and-workers.md). A stale completion cannot replace the first terminal result. Gateway expiry emits no worker metric; telemetry remains best effort.
+
+## Retrying a REST submission
+
+`POST /v1/infer/{model_name}` accepts an optional `Idempotency-Key` header.
+Supply exactly one value containing 1–128 visible ASCII characters (bytes
+0x21–0x7e). Empty values, whitespace, non-ASCII and duplicate header fields
+return 422. The key is case-sensitive. Authentication and the normal API-key
+request limit apply to every attempt; a 429 can delay a replay.
+
+The binding belongs to the authenticated user, so different API keys for that
+user can replay it. Other users have independent bindings and cannot read the
+original user's job. Storage contains a SHA-256 key digest. The request
+fingerprint canonically encodes the model name, explicit requested version
+(or a distinct unpinned marker), and SHA-256 of the exact uploaded bytes.
+Filename and multipart boundaries are ignored. A changed model, pin or byte
+sequence with the same retained key returns 409.
+
+An identical replay returns HTTP 200 and the original queued response,
+including its job ID, model and selected version, even if that job is already
+processing, successful or failed. Poll the original ID for its current state.
+Replay does not reserve another slot, copy the payload, enqueue another entry
+or reroll a canary. It can succeed when new work is refused for capacity or
+the model has since been disabled. Upload size validation still applies.
+A request without the header continues to create a fresh job for each POST.
+
+Keep the original key, bytes, model and requested pin until the submission is
+resolved. If the HTTP response is lost or acceptance is ambiguous, retry that
+same request with the same key after service recovery. A definite admission
+refusal creates no binding. Bindings persist while jobs are active and expire
+with terminal retention, 7,200 seconds after terminal publication. Once the
+binding expires, the same key can create new work. Avoid changing keys merely
+because a response was interrupted. This protects submission; model execution
+may still repeat after crashes.
