@@ -79,6 +79,10 @@ def group_name(worker):
     return f"{worker}_group"
 
 
+def retry_key(worker):
+    return f"inference:retry:{worker}"
+
+
 def _keys(job_id, worker):
     return [f"job:{job_id}", f"payload:{job_id}", DEADLINES, PAYLOAD_BYTES, stream_key(worker), DLQ]
 
@@ -174,33 +178,37 @@ result = redis.pcall('XADD', KEYS[5], '*', 'job_id', ARGV[1], 'model_id', ARGV[4
     'model_version', ARGV[6], 'worker_name', ARGV[3], 'api_key_id', ARGV[7], 'status', 'queued')
 if failed(result) then return rollback() end
 entry = result
-result = redis.pcall('HSET', KEYS[1], 'entry', entry)
+result = redis.pcall('HSET', KEYS[1], 'entry', entry, 'starts', '0')
 if failed(result) then return rollback() end
 return {'ACCEPTED', entry, tostring(deadline)}
 """
 
 _BEGIN = _TYPES + r"""
 if not compatible(KEYS[1], 'hash') or not compatible(KEYS[2], 'string') or not compatible(KEYS[3], 'zset')
-    or not compatible(KEYS[5], 'stream') then return {'RISK', 'invalid_queue_type'} end
+    or not compatible(KEYS[5], 'stream') or not compatible(KEYS[7], 'zset') then return {'RISK', 'invalid_queue_type'} end
 local job = redis.call('HMGET', KEYS[1], 'phase', 'worker', 'entry', 'deadline', 'model_id', 'model_name', 'model_version')
 if not job[1] or job[2] ~= ARGV[2] or job[3] ~= ARGV[3] then return {'STALE'} end
 if job[1] == 'terminal' then return {'RESOLVED'} end
 if not redis.call('ZSCORE', KEYS[3], ARGV[1]) then return {'STALE'} end
 if tonumber(job[4]) <= now_ms() then return {'OVERDUE'} end
+if redis.call('ZSCORE', KEYS[7], ARGV[3]) then return {'STALE'} end
 local pending = redis.pcall('XPENDING', KEYS[5], ARGV[4], ARGV[3], ARGV[3], 1)
 if failed(pending) then
     if string.find(pending.err, 'NOGROUP', 1, true) then return {'STALE'} end
     return redis.error_reply(pending.err)
 end
 if #pending ~= 1 or pending[1][2] ~= ARGV[5] then return {'STALE'} end
+local starts = tonumber(redis.call('HGET', KEYS[1], 'starts') or '0')
+if not starts or starts < 0 or starts % 1 ~= 0 then return {'RISK', 'invalid_attempt_count'} end
+if starts >= 4 then return {'EXHAUSTED'} end
 local payload = redis.call('GET', KEYS[2])
-local result = redis.pcall('HSET', KEYS[1], 'phase', 'processing', 'state', ARGV[7], 'attempt', ARGV[6])
+local result = redis.pcall('HSET', KEYS[1], 'phase', 'processing', 'state', ARGV[7], 'attempt', tostring(starts + 1), 'starts', tostring(starts + 1))
 if failed(result) then return {'RETRY', 'begin_unavailable'} end
-return {'BEGUN', payload or false, job[5], job[6], job[7]}
+return {'BEGUN', payload or false, job[5], job[6], job[7], starts + 1}
 """
 
 _FINISH = _TYPES + r"""
-for i, expected in ipairs({'hash', 'string', 'zset', 'string', 'stream', 'stream'}) do
+for i, expected in ipairs({'hash', 'string', 'zset', 'string', 'stream', 'stream', 'zset'}) do
     if not compatible(KEYS[i], expected) then return {'RISK', 'invalid_queue_type'} end
 end
 local job = redis.call('HMGET', KEYS[1], 'phase', 'worker', 'entry', 'deadline', 'attempt', 'size', 'completed', 'state', 'dlq_id', 'released')
@@ -218,6 +226,7 @@ if fresh then
     if ARGV[7] == 'expiry' then
         if tonumber(job[4]) > now then return {'STALE'} end
     else
+        if redis.call('ZSCORE', KEYS[7], ARGV[3]) then return {'STALE'} end
         if job[1] ~= 'processing' or job[5] ~= ARGV[6] then return {'STALE'} end
         local pending = redis.pcall('XPENDING', KEYS[5], ARGV[4], ARGV[3], ARGV[3], 1)
         if failed(pending) then
@@ -253,6 +262,9 @@ if reason and reason ~= '' and not job[9] then
     end
 end
 if failed(redis.pcall('DEL', KEYS[2])) then return retry('payload_cleanup_unavailable') end
+if redis.call('ZSCORE', KEYS[7], ARGV[3]) and failed(redis.pcall('ZREM', KEYS[7], ARGV[3])) then
+    return retry('retry_cleanup_unavailable')
+end
 local ack = redis.pcall('XACK', KEYS[5], ARGV[4], ARGV[3])
 if failed(ack) and not string.find(ack.err, 'NOGROUP', 1, true) then return retry('ack_unavailable') end
 if failed(redis.pcall('XDEL', KEYS[5], ARGV[3])) then return retry('stream_cleanup_unavailable') end
@@ -270,6 +282,61 @@ if member then
     if failed(redis.pcall('ZREM', KEYS[3], ARGV[1])) then return retry('release_unavailable') end
 end
 return {'FINISHED', fresh and 1 or 0, job[8]}
+"""
+
+_SCHEDULE = _TYPES + r"""
+if not compatible(KEYS[1], 'hash') or not compatible(KEYS[2], 'stream') or not compatible(KEYS[3], 'zset')
+    or not compatible(KEYS[4], 'zset') then return {'RISK', 'invalid_queue_type'} end
+local job = redis.call('HMGET', KEYS[1], 'phase', 'worker', 'entry', 'attempt', 'starts', 'deadline')
+if job[1] ~= 'processing' or job[2] ~= ARGV[2] or job[3] ~= ARGV[3] or job[4] ~= ARGV[6] then return {'STALE'} end
+local now = now_ms()
+if tonumber(job[6]) <= now or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then return {'OVERDUE'} end
+if redis.call('ZSCORE', KEYS[3], ARGV[3]) then return {'STALE'} end
+local pending = redis.pcall('XPENDING', KEYS[2], ARGV[4], ARGV[3], ARGV[3], 1)
+if failed(pending) then return redis.error_reply(pending.err) end
+if #pending ~= 1 or pending[1][2] ~= ARGV[5] then return {'STALE'} end
+local starts = tonumber(job[5])
+if not starts or starts < 1 or starts > 3 then return {'STALE'} end
+local due = now + (2 ^ starts) * 1000
+local added = redis.pcall('ZADD', KEYS[3], 'NX', due, ARGV[3])
+if failed(added) then return {'RETRY', 'schedule_unavailable'} end
+if added ~= 1 then return {'STALE'} end
+return {'SCHEDULED', tostring(due)}
+"""
+
+_TAKE_DUE = _TYPES + r"""
+if not compatible(KEYS[1], 'hash') or not compatible(KEYS[2], 'stream') or not compatible(KEYS[3], 'zset')
+    or not compatible(KEYS[4], 'zset') then return {'RISK', 'invalid_queue_type'} end
+local due = redis.call('ZSCORE', KEYS[3], ARGV[3])
+if not due or tonumber(due) > now_ms() then return {'STALE'} end
+local job = redis.call('HMGET', KEYS[1], 'phase', 'worker', 'entry', 'deadline')
+if not job[1] or job[2] ~= ARGV[2] or job[3] ~= ARGV[3] or job[1] == 'terminal'
+    or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
+    redis.call('ZREM', KEYS[3], ARGV[3]); return {'STALE'}
+end
+if tonumber(job[4]) <= now_ms() then return {'OVERDUE'} end
+local pending = redis.pcall('XPENDING', KEYS[2], ARGV[4], ARGV[3], ARGV[3], 1)
+if failed(pending) then return redis.error_reply(pending.err) end
+if #pending ~= 1 then return {'STALE'} end
+local claimed = redis.pcall('XCLAIM', KEYS[2], ARGV[4], ARGV[5], 0, ARGV[3], 'JUSTID')
+if failed(claimed) or #claimed ~= 1 then return {'RETRY', 'due_claim_unavailable'} end
+if failed(redis.pcall('ZREM', KEYS[3], ARGV[3])) then return {'RETRY', 'due_release_unavailable'} end
+return {'TAKEN', ARGV[3]}
+"""
+
+_HEARTBEAT = _TYPES + r"""
+if not compatible(KEYS[1], 'hash') or not compatible(KEYS[2], 'stream') or not compatible(KEYS[3], 'zset')
+    or not compatible(KEYS[4], 'zset') then return {'RISK', 'invalid_queue_type'} end
+local job = redis.call('HMGET', KEYS[1], 'phase', 'worker', 'entry', 'deadline', 'attempt')
+if job[1] ~= 'processing' or job[2] ~= ARGV[2] or job[3] ~= ARGV[3] or job[5] ~= ARGV[6]
+    or tonumber(job[4]) <= now_ms() or not redis.call('ZSCORE', KEYS[4], ARGV[1])
+    or redis.call('ZSCORE', KEYS[3], ARGV[3]) then return {'STALE'} end
+local pending = redis.pcall('XPENDING', KEYS[2], ARGV[4], ARGV[3], ARGV[3], 1)
+if failed(pending) then return redis.error_reply(pending.err) end
+if #pending ~= 1 or pending[1][2] ~= ARGV[5] then return {'STALE'} end
+local claimed = redis.pcall('XCLAIM', KEYS[2], ARGV[4], ARGV[5], 0, ARGV[3], 'IDLE', 0, 'JUSTID')
+if failed(claimed) or #claimed ~= 1 then return {'RETRY', 'heartbeat_unavailable'} end
+return {'ALIVE'}
 """
 
 
@@ -313,16 +380,40 @@ async def admit_job(redis, job_id, owner, worker, model_id, model_name, model_ve
 
 async def begin_job(redis, job_id, worker, entry, consumer, attempt):
     state = json.dumps({"job_id": job_id, "status": "processing"})
-    reply = await _eval(redis, _BEGIN, _keys(job_id, worker), [job_id, worker, text(entry), group_name(worker), consumer, attempt, state])
+    reply = await _eval(redis, _BEGIN, _keys(job_id, worker) + [retry_key(worker)], [job_id, worker, text(entry), group_name(worker), consumer, attempt, state])
     code = _check_reply(reply)
     if code in {"OVERDUE", "RESOLVED"}:
         await expire_job(redis, job_id)
         return None
     if code == "STALE":
         return None
+    if code == "EXHAUSTED":
+        return {"exhausted": True}
     if code != "BEGUN":
         raise RuntimeError("unexpected begin reply")
-    return {"payload": reply[1], "model_id": text(reply[2]), "model_name": text(reply[3]), "model_version": text(reply[4])}
+    return {"payload": reply[1], "model_id": text(reply[2]), "model_name": text(reply[3]), "model_version": text(reply[4]), "attempt": int(reply[5])}
+
+
+async def schedule_retry(redis, job_id, worker, entry, consumer, attempt):
+    keys = [f"job:{job_id}", stream_key(worker), retry_key(worker), DEADLINES]
+    reply = await _eval(redis, _SCHEDULE, keys, [job_id, worker, text(entry), group_name(worker), consumer, str(attempt)])
+    code = _check_reply(reply)
+    return int(reply[1]) if code == "SCHEDULED" else None
+
+
+async def take_due_retry(redis, job_id, worker, entry, consumer):
+    keys = [f"job:{job_id}", stream_key(worker), retry_key(worker), DEADLINES]
+    reply = await _eval(redis, _TAKE_DUE, keys, [job_id, worker, text(entry), group_name(worker), consumer])
+    code = _check_reply(reply)
+    if code == "OVERDUE":
+        await expire_job(redis, job_id)
+    return code == "TAKEN"
+
+
+async def heartbeat_job(redis, job_id, worker, entry, consumer, attempt):
+    keys = [f"job:{job_id}", stream_key(worker), retry_key(worker), DEADLINES]
+    reply = await _eval(redis, _HEARTBEAT, keys, [job_id, worker, text(entry), group_name(worker), consumer, str(attempt)])
+    return _check_reply(reply) == "ALIVE"
 
 
 async def finish_job(redis, job_id, worker, entry, consumer="", attempt="", *, result=None, error_code="", message="", expiry=False):
@@ -333,7 +424,7 @@ async def finish_job(redis, job_id, worker, entry, consumer="", attempt="", *, r
         raise ValueError("unknown queue error category")
     state = {"job_id": job_id, "status": "failed" if error_code else "success"}
     state.update({"error": safe_errors[error_code]} if error_code else {"result": result})
-    reply = await _eval(redis, _FINISH, _keys(job_id, worker), [job_id, worker, text(entry), group_name(worker), consumer,
+    reply = await _eval(redis, _FINISH, _keys(job_id, worker) + [retry_key(worker)], [job_id, worker, text(entry), group_name(worker), consumer,
                         attempt, "expiry" if expiry else "worker", json.dumps(state, allow_nan=False), error_code])
     code = _check_reply(reply)
     if code == "STALE":
