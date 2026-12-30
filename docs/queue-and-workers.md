@@ -12,26 +12,31 @@ entry. Live streams are never trimmed. Each exact worker name owns
 
 ```mermaid
 stateDiagram-v2
+    [*] --> refused: admission or quota refusal
+    refused --> [*]
     [*] --> queued: atomic acceptance
     queued --> processing: verified pending owner and entry
-    processing --> processing: same entry, retries after 2/4/8 seconds
+    processing --> delayed: schedule same pending entry
+    delayed --> processing: due transfer and new reserved start
+    delayed --> failed: deadline reached
     processing --> success: first conditional completion
     processing --> failed: invalid input or retries exhausted
     queued --> failed: deadline reached
     processing --> failed: deadline reached
-    success --> [*]
-    failed --> [*]
+    success --> expired: completion retention elapsed
+    failed --> expired: completion retention elapsed
+    expired --> [*]
 ```
 
-| Key | Meaning and lifetime |
-|---|---|
-| `payload:<id>` | Binary bytes, absent from streams and public responses; expires at the admission deadline and is deleted on terminal publication/cleanup |
-| `job:<id>` | One hash containing owner and serialized public state together, exact worker/entry, model identity, deadline, payload size and current attempt |
-| `inference:deadlines` | One active membership per queued/processing job; also retains an interrupted terminal cleanup until it can release capacity |
-| `inference:payload_bytes` | Exact reserved payload-byte sum, including pending retries; release uses the size stored in the hash even if the raw payload expired |
-| `inference_jobs:<worker>` | One live entry per accepted job until terminal cleanup ACKs/deletes that matching entry; no MAXLEN |
-| `inference:retry:<worker>` | Due time by original stream entry ID for a durable delayed retry; removed on a due transfer or terminal cleanup |
-| `inference_jobs_dlq` | Safe failure category and identifying model/job metadata; approximate 1,000-entry diagnostic history, not a complete failure ledger |
+| Key                        | Meaning and lifetime                                                                                                                           |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `payload:<id>`             | Binary bytes, absent from streams and public responses; expires at the admission deadline and is deleted on terminal publication/cleanup       |
+| `job:<id>`                 | One hash containing owner and serialized public state together, exact worker/entry, model identity, deadline, payload size and current attempt |
+| `inference:deadlines`      | One active membership per queued/processing job; also retains an interrupted terminal cleanup until it can release capacity                    |
+| `inference:payload_bytes`  | Exact reserved payload-byte sum, including pending retries; release uses the size stored in the hash even if the raw payload expired           |
+| `inference_jobs:<worker>`  | One live entry per accepted job until terminal cleanup ACKs/deletes that matching entry; no MAXLEN                                             |
+| `inference:retry:<worker>` | Due time by original stream entry ID for a durable delayed retry; removed on a due transfer or terminal cleanup                                |
+| `inference_jobs_dlq`       | Safe failure category and identifying model/job metadata; approximate 1,000-entry diagnostic history, not a complete failure ledger            |
 
 Active metadata has no blind expiry. A terminal hash retains owner and final state
 for 7,200 seconds from publication. Retrying cleanup does not refresh that original
@@ -55,11 +60,10 @@ results, other clients and allocator overhead still require operational reserve;
 adjust the budget downward if pressure testing shows insufficient completion room.
 
 A definite refusal is HTTP 503 with `Retry-After: 1`; no accepted-job state is left
-by that refused attempt. Quota-write availability failures also produce a sanitized
-503. Existing 404, upload 413 and quota 429 behavior remains. A lost admission reply
+by that refused attempt. Quota-write availability failures also produce a sanitized 503. Existing 404, upload 413 and quota 429 behavior remains. A lost admission reply
 is different: `Job acceptance could not be confirmed; do not assume rejection`.
 That response has no retry header. Automatically repeating a POST can create a new
-job; client replay/idempotency keys are not provided.
+job; preserve and retry the same Idempotency-Key and exact request to resolve a retained binding. Unkeyed requests have no replay protection.
 
 ## Consumer and terminal transitions
 
@@ -154,56 +158,36 @@ producing a model result. Metrics are best effort and may be absent after an
 ambiguous write reply. Redis persistence remains a separate limitation; this
 does not establish exactly-once inference or unlimited durability.
 
-### Verified local recovery behavior
+### Reproduction and evidence
 
-The focused command is `python -m pytest -q
-tests/test_consumer_reliability.py tests/test_crash_recovery.py
-tests/test_queue_lifecycle.py` inside the isolated test helper environment.
-The crash tests use disposable Python children and a separate, owned Redis 7
-service; inference is deterministic stub logic. One elapsed test observed
-2.012, 4.063 and 8.029 seconds between model starts for the 2/4/8-second
-schedule (test tolerance: 0.5 seconds beyond each due interval). A two-job
-probe on the same 1-byte inputs observed healthy B finish 14.054 seconds
-after failing A began before this change, and 0.037 seconds afterward, ahead
-of A's first retry at 2.242 seconds. These are individual local observations,
-not throughput estimates.
-
-The guarded command `python scripts/verify_backlog.py --jobs 12000
---redis-url redis://127.0.0.1:16380/9 --redis-container modelmesh-p04-redis
---output <private-evidence-directory>` ran against an empty dedicated DB in
-Redis 7.4.12 with a 256-byte fixture. It admitted 10,000 jobs, refused 2,000
-at the count cap, and reconciled exactly 10,000 terminal successes with zero
-missing IDs, pending entries, live entries, payload leftovers, active
-reservations or reserved bytes. The actual consumer used stub inference here;
-separate real smoke checks exercised both default OCR and ASR models.
+Use `python -m pytest -q tests/test_consumer_reliability.py tests/test_crash_recovery.py tests/test_queue_lifecycle.py` inside the isolated [test environment](testing.md#running-the-tests). Inference is substituted in crash/high-volume tests. Historical and current results, exact sample counts and limits are centralized in the [measured ledger](local-verification-results.md).
 
 ## The workers
 
 Both workers expose the same three interfaces and share the same consumer and metrics code. They differ only in the model.
 
-|                                 | `doc-ocr`                                                                           | `asr`                                                                                    |
-| ------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Model                           | EasyOCR, English only, CPU                                                          | OpenAI Whisper `tiny` (`WHISPER_MODEL`), CPU                                             |
-| Input                           | Image bytes (decoded with OpenCV)                                                   | Audio bytes (decoded by `ffmpeg` through Whisper)                                        |
-| Result                          | `{ "text": "<lines joined by \n>", "avg_confidence": 0.0 to 1.0, "line_count": n }` | `{ "text": "…" }` only (no confidence, segments or language)                             |
-| Invalid input                   | `ValueError("Invalid image data")`                                                  | `RuntimeError` "Failed to load audio" is converted to `ValueError("Invalid audio data")` |
-| HTTP port                       | 8001                                                                                | 8002                                                                                     |
-| gRPC                            | `Predict` only                                                                      | `Predict` and `PredictStream`                                                            |
-| Registry seed                   | `supports_streaming = false`                                                        | `supports_streaming = true`                                                              |
-| Model loading                   | At **import** of `inference.py`                                                     | Lazily, under a lock, preloaded at start-up                                              |
-| Reported memory (idle, Compose) | 1.185 GiB                                                                           | 1.084 GiB                                                                                |
+|               | `doc-ocr`                                                                           | `asr`                                                                                    |
+| ------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Model         | EasyOCR, English only, CPU                                                          | OpenAI Whisper `tiny` (`WHISPER_MODEL`), CPU                                             |
+| Input         | Image bytes (decoded with OpenCV)                                                   | Audio bytes (decoded by `ffmpeg` through Whisper)                                        |
+| Result        | `{ "text": "<lines joined by \n>", "avg_confidence": 0.0 to 1.0, "line_count": n }` | `{ "text": "…" }` only (no confidence, segments or language)                             |
+| Invalid input | `ValueError("Invalid image data")`                                                  | `RuntimeError` "Failed to load audio" is converted to `ValueError("Invalid audio data")` |
+| HTTP port     | 8001                                                                                | 8002                                                                                     |
+| gRPC          | `Predict` only                                                                      | `Predict` and `PredictStream`                                                            |
+| Registry seed | `supports_streaming = false`                                                        | `supports_streaming = true`                                                              |
+| Model loading | At **import** of `inference.py`                                                     | Lazily, under a lock, preloaded at start-up                                              |
 
-Neither worker limits image dimensions or audio duration; only the byte cap applies. A small compressed upload can still decode to something large.
+OCR checks image pixels and ASR bounds duration/decoded work in addition to byte limits; see [API input policy](api.md#upload-and-decoded-input-policy). Compressed size alone does not predict memory use.
 
 ### HTTP interface
 
 `POST /infer` with a multipart `file`. It reads the whole file and returns JSON; invalid input is `400`. The ASR worker also checks the content type against an allow-list (audio types and `application/octet-stream`, which is what the gateway sends). `GET /health` always returns `{"status": "ok"}`: it does not check the model, Redis or ClickHouse.
 
-The workers do not enforce a size limit; the gateway does.
+Workers independently enforce file/envelope and decoded-input limits, even when a caller bypasses the gateway.
 
 ### gRPC servers
 
-The service is `InferenceWorker`. The `.proto` file was not in the reviewed export, so this is the contract **inferred from how the code uses it**:
+The service is `modelmesh.InferenceWorker`, defined by the tracked [inference.proto](../inference.proto):
 
 | RPC                                       | Request                                                                    | Response                                                                                |
 | ----------------------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -214,11 +198,11 @@ Behaviour to be aware of:
 
 - **`PredictStream` transcribes each chunk independently** as a complete audio file. It is not incremental transcription. The gateway sends exactly **one** final chunk, so in practice it is whole-file transcription.
 - **`confidence` is always `0.0`**, because `transcribe()` returns only text.
-- A per-chunk failure is returned as a normal result whose `partial_text` is `[Error: <message>]`, indistinguishable from a transcript except by that prefix.
-- `Predict` reports failures with gRPC status `INTERNAL` and the raw exception text in the details.
+- A per-chunk failure terminates with a sanitized RPC status; it is not transcript text.
+- `Predict` maps invalid input to INVALID_ARGUMENT, input limits to RESOURCE_EXHAUSTED and unexpected errors to a fixed INTERNAL message.
 - The OCR worker has no `PredictStream`; calling it returns `UNIMPLEMENTED`.
 - Insecure channels, no TLS. The gateway opens a **new channel per call** (30 s timeout for `Predict`, 60 s for `PredictStream`). Message limit is `MAX_UPLOAD_BYTES + 1 MiB` on both sides.
-- Server threads: `GRPC_MAX_WORKERS` (10 locally, 3 in the Kubernetes manifests). Concurrent calls share one model instance without a lock around inference.
+- Server threads: `GRPC_MAX_WORKERS` (10 locally, 3 in the Kubernetes manifests). Concurrent calls share one model instance with a per-process lock; waiting handlers check cancellation before starting.
 
 ### Supervision
 
@@ -233,7 +217,7 @@ Protobuf bindings are built into the images. `entrypoint.sh` starts the HTTP ser
 
 ## Metrics
 
-Each worker writes one ClickHouse row per finished job when `CLICKHOUSE_HOST` is set. See [Data stores](data-stores.md#clickhouse).
+Each winning consumer completion may attempt one best-effort ClickHouse insert when `CLICKHOUSE_HOST` is set. Cooldown, process failure and ambiguous transition replies can omit rows; delivery is not guaranteed. See [Data stores](data-stores.md#clickhouse).
 
 ## Queue implementation
 
@@ -269,3 +253,70 @@ jobs using the matching gateway/worker helper, and preserve retained bindings
 and results. A rolled-back gateway without idempotency support will create
 fresh jobs for retries; clients must stop automatic keyed retries during such
 a rollback. Do not delete live binding, payload or reservation keys manually.
+
+## Worked timeline and critical regression edges
+
+Schematic timeline: job A is admitted, its original stream entry is claimed and `begin_job` reserves start 1. A transient failure schedules that same entry for Redis time plus 2 seconds. The consumer can finish unrelated B while A stays publicly processing. At due time ownership transfers, start 2 is reserved and succeeds. `finish_job` first publishes success, then removes payload/retry entry, ACKs/deletes the live entry, assigns absolute terminal retention and releases byte/count capacity. Repeating cleanup resumes from checkpoints; it does not decrement twice. Timings here are configured delays, not measured observations.
+
+| Edge                        | Regression in tracked source                                                                                                                                         | Expected invariant                                                                             |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Admission race / bytes      | [test_queue_lifecycle.py](../tests/test_queue_lifecycle.py) `test_concurrent_admission_count_and_binary_boundary`, `test_payload_byte_boundary_with_spare_job_count` | Count and byte boundaries checked atomically; no live-job trimming                             |
+| Lost reply / server refusal | same file `test_lost_admission_reply_is_unknown_and_never_compensated`, `test_admission_rolls_back_only_its_writes_on_server_failure`                                | Unknown outcome never causes speculative deletion; definite refusal rolls back only its writes |
+| Ownership / terminal race   | same file `test_stale_attempt_worker_entry_and_consumer_cannot_publish`, `test_owner_read_racing_finish_never_has_a_gap`                                             | Wrong attempt/entry/worker cannot publish; coherent owner/state                                |
+| Deadline / missing worker   | same file `test_deadline_expiry_with_missing_worker_or_late_completion`, `test_late_success_itself_enforces_deadline`                                                | Deadline wins; accepted work becomes failed rather than silently disappearing                  |
+| Cleanup interruption        | same file `test_interrupted_terminal_cleanup_resumes_without_double_release_or_dlq`, `test_capacity_release_checkpoint_is_resumable`                                 | Resumable cleanup without repeated release/diagnostic                                          |
+| Read before begin crash     | [test_crash_recovery.py](../tests/test_crash_recovery.py) `test_child_exits_after_read_before_begin`                                                                 | PEL recovery without spending an unreserved start                                              |
+| Crash after begin           | same file `test_child_exit_after_begin_consumes_attempt_budget`                                                                                                      | Reserved start survives child exit; bounded total                                              |
+| Crash after schedule        | same file `test_child_exit_after_scheduling_preserves_one_due_member`                                                                                                | Exactly one delayed member for original entry                                                  |
+| Crash after due transfer    | same file `test_child_exit_after_due_transfer_is_reclaimable`                                                                                                        | Entry remains recoverable through PEL                                                          |
+| Crash after terminal        | same file `test_child_exit_after_terminal_write_does_not_duplicate_effects`                                                                                          | Terminal state wins; no repeated final effect                                                  |
+| Stale slow worker           | same file `test_slow_child_cannot_overwrite_new_owner_result`                                                                                                        | Replacement owner's result protected                                                           |
+| Heartbeat / group loss      | same file `test_heartbeat_keeps_slow_job_from_second_consumer`, `test_recreated_group_reads_unresolved_live_entry`                                                   | Slow live job not stolen; group can rediscover unresolved work                                 |
+| Keyed replay races          | [test_idempotency.py](../tests/test_idempotency.py) `test_twenty_concurrent_requests_two_keys_one_owner`                                                             | Same user/key/fingerprint yields original job through either API key                           |
+
+A stream entry is the delivery record; a pending entry is group delivery ownership, not another payload. Delayed membership stores the original entry ID. Admission capacity includes queued, processing, delayed and interrupted terminal cleanup. No separate heartbeat key is created: attempt identity is in the job hash and pending-entry idle time is refreshed through validated ownership. Unknown worker names can admit work with no consumer; deadlines provide eventual terminal resolution while maintenance is running. Diagnostic DLQ entries have a bounded history, not a redrive API or complete audit log.
+
+## Retry, crash and replay boundaries
+
+```mermaid
+sequenceDiagram
+    participant W as Consumer A
+    participant R as Redis lifecycle
+    participant B as Consumer B
+    W->>R: begin_job reserves attempt before model start
+    alt transient model failure
+        W->>R: schedule_retry keeps same pending entry
+        W->>W: select other work while delay is durable
+        B->>R: take_due_retry validates due and transfers PEL owner
+        B->>R: begin_job reserves next attempt
+    else process exits
+        B->>R: reclaim stale pending entry
+        B->>R: begin_job validates owner and start budget
+    end
+    B->>R: finish_job with current attempt token
+    R->>R: first terminal state then resumable cleanup
+    W->>R: late finish from stale attempt
+    R-->>W: no terminal overwrite
+```
+
+```mermaid
+sequenceDiagram
+    participant C as Same user through either API key
+    participant G as Gateway
+    participant R as Redis
+    C->>G: same Idempotency-Key and exact request
+    G->>R: normal quota then lookup binding
+    alt fingerprint matches
+        R-->>G: original response and selected version
+        G-->>C: HTTP 200 original job ID
+    else fingerprint conflicts
+        G-->>C: HTTP 409
+    else binding absent
+        G->>G: resolve model and generate candidate UUID
+        G->>R: atomic recheck and admission
+        R-->>G: accepted winner or concurrent replay
+        G-->>C: HTTP 200 winner metadata
+    end
+```
+
+Source: lifecycle scripts and `job_queue.request_identity`. Replay does not allocate capacity; it does consume normal quota. If quota refuses, the lookup path is not reached. Recovery can repeat native execution even though stale terminal writes are fenced.
