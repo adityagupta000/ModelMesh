@@ -39,6 +39,11 @@ spec:
           ports:
             - containerPort: 8002
             - containerPort: 50051
+          startupProbe:
+            httpGet: { path: /health, port: 8002 }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
           readinessProbe:
             httpGet: { path: /health, port: 8002 }
             initialDelaySeconds: 30
