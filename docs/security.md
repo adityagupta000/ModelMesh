@@ -27,7 +27,7 @@ Everything to the right of the gateway trusts the network it sits on. There is n
 | Admin                | Registry writes need `is_admin`; admin cannot be granted through the API                                                                       | `auth.py`                 |
 | Job privacy          | A job is visible only to the user who created it; a foreign job returns the same `404` as a missing one                                        | `job_queue.py` (verified) |
 | Rate limiting        | Atomic fixed-window per-key and per-account counters in Redis                                                                                                                | `rate_limit.py`           |
-| Upload size          | One cap (default 10 MiB) on REST and both WebSocket paths; also `--ws-max-size` on the server                                                  | `main.py`, Dockerfile     |
+| Upload size          | Exact 10 MiB file cap, pre-parser multipart envelope, pixel/audio policies and gRPC aggregate bounds; server frame cap                                                  | `main.py`, Dockerfile     |
 | Registry input       | `version` pattern, `protocol` and `status` literals, `canary_percent` range, enforced by Pydantic and by database CHECK constraints            | `schemas.py`, `init.sql`  |
 | SQL                  | Named parameters throughout; the one dynamic `UPDATE` builds its column list from a fixed allow-list                                           | `registry.py`             |
 | Public model listing | `endpoint` and `worker_name` are not returned                                                                                                  | `main.py` (verified)      |
@@ -53,13 +53,13 @@ Every item was confirmed by reading the code; those marked **verified** were als
 - **Account and key limits are separate.** A user chooses a 1–1,000 per-key rate, while all keys share `USER_INFER_RPM` (demo default 1,000). Active key creation is serialized per user and capped by `MAX_ACTIVE_KEYS_PER_USER` (demo default 5).
 - **Owner key management.** JWT-protected listing omits hashes and secrets; self-revocation applies only to the owner's non-admin keys. Ordinary endpoints cannot grant or revoke admin. Over-cap legacy users retain existing keys.
 - **Protect the signing secret.** Startup rejects missing, blank, known placeholder and shorter-than-32-UTF-8-byte values. Compose also requires an explicit URL-safe PostgreSQL password, shared with the gateway connection URL. Keep generated values in private files; rotating JWT_SECRET invalidates existing JWTs, while changing an environment variable does not rotate an initialized PostgreSQL role.
-- **API keys travel in the WebSocket URL** (`?api_key=`). The gateway redacts its own logs; reverse proxies and browser history may not.
+- **Prefer first-frame WebSocket authentication.** Send `{"api_key":"<key>"}` within 5 seconds, before ready. Legacy query credentials remain enabled by `ALLOW_WS_QUERY_KEY=true`; gateway redaction cannot protect browser/proxy history. Disable the option after client migration. No credentials are returned in ready or printed in client connection status.
 - **The WebSocket is accepted before authentication.** Unauthenticated clients can hold a connection open briefly before being closed with 4401.
 - An admin can set a model's `endpoint` to **any string**. The gateway will POST user uploads to it on the WebSocket path. Admin keys are therefore powerful; treat them like root credentials. (The Phase 11 report records a local admin credential that was accidentally exposed and rotated; the guard script takes the admin key from the environment, not the command line, for this reason.)
 
 ### Information disclosure
 
-- **WebSocket errors return raw exception text** (**verified**). When a worker responds with an HTTP error, the client receives a message containing the worker's internal URL, which `/v1/models` is built to hide. gRPC failures return the worker's exception text in the status details.
+- **Direct errors are sanitized.** HTTP/gRPC worker failures map to controlled errors without raw exception details, internal URLs or paths. ASR streaming failures terminate the RPC instead of becoming successful transcript text. The generic gateway socket error was already sanitized before this phase; worker gRPC and client handling still required correction.
 - **`GET /v1/models` is public** and shows model IDs, versions, status and `canary_percent`.
 - Worker `/health` is unauthenticated and uninformative by design.
 
@@ -67,14 +67,14 @@ Every item was confirmed by reading the code; those marked **verified** were als
 
 - **Uploads are retained after processing.** The payload stays in Redis for an hour even after the job succeeds (**verified**); results and ownership for two hours; both are lost on a Redis restart in Kubernetes. There is no per-job delete endpoint and no encryption at rest.
 - Results contain the extracted text or transcript, which may be personal data.
-- The size cap on REST is checked **after** the body is parsed; there is no HTTP-level body limit in the application. Put a limit in front of it.
+- The gateway and both workers guard upload routes before multipart parsing: actual body bytes are capped at `MAX_UPLOAD_BYTES + 65536`, including unknown-length transfers and extra form fields. File reads remain separately capped at the exact default 10 MiB plus one detection byte. The guard uses a bounded spool and closes it on all exits; an edge limit remains useful for connection-level abuse.
 - Memory exhaustion: with the Kubernetes Redis limit (200 MB, no eviction), a single client sending maximum-size uploads makes the **16th request fail with HTTP 500** (**verified**), and `/ready` keeps returning 200. See [Data stores](data-stores.md).
-- Neither worker limits image dimensions or audio duration, and both decode untrusted input (OpenCV, EasyOCR, `ffmpeg` through Whisper) as root.
+- OCR inspects image headers using Pillow (runtime pin 13.0.0), caps pixels at the configurable demo default 16,000,000 and rechecks decoded shape. ASR uses bounded local-file ffprobe before Whisper with a configurable 300-second demo cap; missing duration requires bounded decode through one extra sample, rejecting excess rather than truncating. Temporary audio files are removed after write/decode/model failures. These policies do not establish safe capacity for every encoded input.
 
 ### Deployment hygiene
 
 - **Keep deployment credentials private.** `.env` variants and the local Kubernetes Secret paths are ignored; `.env.example` contains no usable credentials. Previously tracked Secret material is removed from the current tree; operators must rotate any historically deployed values through a planned procedure. In namespace `modelmesh`, provision `db-secret` keys `url` and `postgres-password`, and `jwt-secret` key `secret`, from private files as shown in [Getting started](getting-started.md#run-on-kubernetes-minikube). No live cluster Secret is removed by this change.
-- **All containers run as root**; no `securityContext`, `runAsNonRoot`, read-only filesystem, resource quotas beyond requests and limits, or NetworkPolicies.
+- Application images run as UID 10001. They still lack a read-only filesystem and network policy; this is not comprehensive container hardening. Data-service images have their own user configuration.
 - ClickHouse runs with `CLICKHOUSE_SKIP_USER_SETUP=1` in development (no default-user password).
 - No dependency or image scanning, and no CI pipeline.
 - A model-registry write by anyone with an admin key takes effect on the next request with no audit trail.
@@ -89,7 +89,7 @@ Every item was confirmed by reading the code; those marked **verified** were als
 6. **Replace development secrets**; do not use the committed values.
 7. Keep worker mappings on loopback for local debugging; remove them entirely outside trusted local development.
 8. Decide **retention**: how long uploads and results may remain, and how to delete them.
-9. Remove or protect `/docs` and `/openapi.json`; stop returning raw exception text over the WebSocket.
+9. Remove or protect `/docs` and `/openapi.json`; keep direct error responses sanitized and review new error paths.
 10. Run containers as a non-root user and add resource and image scanning to a pipeline.
 
 ## What was verified for this document
@@ -98,7 +98,7 @@ Against a real Postgres 16 and Redis 7:
 
 - Foreign users cannot read a job (404); the owner can.
 - `/v1/models` entries contain no `endpoint` or `worker_name`.
-- The WebSocket error path returns the internal worker URL.
+- Historical WebSocket internal-URL disclosure is superseded by controlled direct errors; the current generic gateway error was already safe at the baseline.
 - A finished job's payload remains in Redis (TTL 3600).
 - A full Redis causes a 500 on upload while `/ready` stays 200.
 - `/docs`, `/redoc`, `/openapi.json` return 200; `/metrics` returns 404; a CORS preflight returns 405 and no security headers are present.
@@ -172,3 +172,34 @@ full minute of wall-clock waiting. Fresh and representative legacy scratch
 schemas accepted migration 005 twice without changing their key row; an
 invalid fixture was refused with counts only and remained unchanged. These
 are local correctness measurements, not public-traffic capacity estimates.
+
+
+## Direct-path verification and limits
+
+The direct-path tests use real in-process gRPC transport with controlled model
+substitutes, ASGI multipart requests with and without Content-Length, and actual
+Redis/PostgreSQL for quota/credential regression. They cover exact file and
+aggregate boundaries, malformed/empty inputs, safe worker failures, query auth
+on/off, first-frame authentication, deterministic close codes, timeouts,
+disconnects, temporary-file cleanup and HTTP client reuse. Busy native substitutes
+prove cheap health requests can run while one model call is active. Separate
+smoke runs exercise actual OCR/ASR models; unit substitutes are not accuracy or
+performance evidence. Run the seven direct-path test modules in the guarded test
+environment; common verification also retains queue/recovery/idempotency/accounts.
+
+A connection authenticates and charges its shared account/key quota once. A key
+revoked before that lookup fails; revocation after ready applies to the next
+connection, not the already-authorized operation. Worker ports remain trusted,
+unauthenticated local debugging interfaces which can bypass gateway quotas.
+Native inference cannot be forcibly stopped by cancelling an asyncio task or
+closing a gRPC connection. HTTP worker slots remain held until native completion;
+gRPC handlers check cancellation before starting a waiting call. HTTP, gRPC and
+queue processes remain separate, with their existing separate model copies.
+
+The Python/browser clients authenticate in the first frame, require ready before
+upload and validate one final structured result. WebSocket is a whole-file
+transport, not incremental transcription. ASR's legacy confidence 0.0 is not a
+measured confidence. No transport speed advantage is established here. Defaults
+are input policy rather than a production capacity claim. Other historical
+security/operations observations above still need the planned complete evidence
+and documentation reconciliation; this phase does not certify public deployment.
