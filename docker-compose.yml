@@ -25,6 +25,7 @@ services:
       - LOGIN_RPM=${LOGIN_RPM:-30}
       - ALLOW_WS_QUERY_KEY=${ALLOW_WS_QUERY_KEY:-true}
       - MAX_STREAM_CHUNKS=${MAX_STREAM_CHUNKS:-64}
+      - MODEL_MESH_WORKER_ENDPOINTS=${MODEL_MESH_WORKER_ENDPOINTS:-http://doc-ocr-worker:8001/infer,http://asr-worker:8002/infer,doc-ocr-worker:50051,asr-worker:50051}
     restart: on-failure
 
   doc-ocr-worker:
