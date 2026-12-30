@@ -48,6 +48,8 @@ spec:
               value: "true"
             - name: MAX_STREAM_CHUNKS
               value: "64"
+            - name: MODEL_MESH_WORKER_ENDPOINTS
+              value: "http://doc-ocr-worker:8001/infer,http://asr-worker:8002/infer,doc-ocr-worker:50051,asr-worker:50051"
           livenessProbe:
             httpGet: { path: /health, port: 8000 }
             initialDelaySeconds: 5

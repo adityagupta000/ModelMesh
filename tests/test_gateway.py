@@ -152,6 +152,27 @@ async def test_canary_percent_zero_routes_stable(monkeypatch, db):
     assert result.version == "v9"
 
 
+@pytest.mark.parametrize('percent', [0, 1, 99, 100])
+async def test_all_inclusive_routing_boundaries(monkeypatch, db, percent):
+    versions = [_model('v1', 100), _model('v2', 100), _model('v9', 100), _model('v10', percent)]
+    monkeypatch.setattr(main.registry, 'list_versions', lambda *args: _async_result(versions))
+    counts = {'v1': 0, 'v10': 0}
+    for roll in range(1, 101):
+        monkeypatch.setattr(main.random, 'randint', lambda a, b, value=roll: value)
+        selected = await main.get_model_with_canary(db, 'custom')
+        assert selected.version in counts
+        counts[selected.version] += 1
+    assert counts == {'v1': 100-percent, 'v10': percent}
+    print('P09_ROUTING', {'stable': 'v1', 'canary': 'v10', 'configured_percent': percent,
+                        'decisions': sum(counts.values()), 'stable_selections': counts['v1'],
+                        'canary_selections': counts['v10'], 'unexpected': 0,
+                        'observed_percent': counts['v10'] / sum(counts.values()) * 100,
+                        'deviation_percentage_points': abs(counts['v10'] - percent),
+                        'method': 'exhaustive deterministic rolls 1..100', 'seed': None,
+                        'tolerance_percentage_points': 0, 'result': 'pass',
+                        'accepted_jobs': 0, 'completed_jobs': 0, 'successful_executions': 0})
+
+
 async def test_canary_roll_at_boundary_is_canary(monkeypatch, db):
     versions = [_model("v9", 50), _model("v10", 50)]
     monkeypatch.setattr(
@@ -203,6 +224,7 @@ async def test_disabled_model_name_returns_503(monkeypatch, db):
 
     monkeypatch.setattr(main.registry, "list_versions", no_active_versions)
     monkeypatch.setattr(main.registry, "get_model", existing_disabled)
+    monkeypatch.setattr(main.registry, 'model_exists', lambda *args: _async_result(True))
 
     with pytest.raises(main.HTTPException) as exc:
         await main.get_model_with_canary(db, "custom")

@@ -1,11 +1,11 @@
 import argparse
 import json
 import os
-import re
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
+from versioning import select_stable_and_canary, version_number as _version_number, AmbiguousVersions
 
 
 @dataclass
@@ -25,9 +25,13 @@ def decide(
 ) -> tuple[str, str]:
     if canary_percent == 0:
         return "noop", "canary already at 0"
+    if canary_percent == 100:
+        return "hold", "no comparable stable cohort"
+    if not 0 < canary_percent < 100:
+        return 'hold', 'invalid canary percentage'
     if stable.n < cfg.min_requests:
         return "hold", "not enough stable traffic"
-    expected = stable.n * canary_percent / max(1, 100 - canary_percent)
+    expected = stable.n * canary_percent / (100 - canary_percent)
     if expected >= cfg.min_requests and canary.n < 0.2 * expected:
         return (
             "rollback",
@@ -41,23 +45,6 @@ def decide(
             f"canary error rate {canary.err:.2f} vs stable {stable.err:.2f}",
         )
     return "hold", "healthy"
-
-
-def _version_number(version: str) -> int:
-    match = re.search(r"\d+", version)
-    return int(match.group()) if match else 0
-
-
-def select_stable_and_canary(
-    models: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    active = [model for model in models if model["status"] == "active"]
-    if len(active) < 2:
-        return None
-
-    stable = min(active, key=lambda model: _version_number(model["version"]))
-    canary = max(active, key=lambda model: _version_number(model["version"]))
-    return stable, canary
 
 
 def query_model_stats(
@@ -79,20 +66,48 @@ def query_model_stats(
         GROUP BY model_version
     """
 
-    for stable, canary in model_pairs:
-        rows = client.query(
-            query,
-            parameters={"name": canary["name"], "window": window_min},
-        ).result_rows
-        stats = {
-            version: Stats(int(n), float(err))
-            for version, n, err in rows
-        }
-        results[canary["name"]] = (
-            stats.get(stable["version"], Stats(0, 0.0)),
-            stats.get(canary["version"], Stats(0, 0.0)),
-        )
+    try:
+        for stable, canary in model_pairs:
+            rows = client.query(
+                query,
+                parameters={"name": canary["name"], "window": window_min},
+            ).result_rows
+            stats = {version: Stats(int(n), float(err)) for version, n, err in rows}
+            results[canary["name"]] = (
+                stats.get(stable["version"], Stats(0, 0.0)),
+                stats.get(canary["version"], Stats(0, 0.0)),
+            )
+    finally:
+        client.close()
     return results
+
+
+def rollout_timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
+            raise ValueError
+        if parsed > datetime.now(timezone.utc):
+            raise ValueError
+        return parsed
+    except ValueError:
+        raise argparse.ArgumentTypeError('must be a past UTC timestamp with an explicit offset') from None
+
+
+def apply_eligibility(stable, canary, percent, cfg, started_at, window_min, confirmed, now):
+    """Completion imbalance alone never authorizes a write."""
+    if not started_at:
+        return False, 'rollout start required'
+    if (now - started_at).total_seconds() < window_min * 60:
+        return False, 'full rollout window has not elapsed'
+    if not confirmed:
+        return False, 'comparable unpinned traffic and healthy metrics window must be confirmed'
+    if not 0 < percent < 100:
+        return False, 'no comparable stable cohort'
+    if (stable.n < cfg.min_requests or canary.n < cfg.min_requests
+            or canary.err - stable.err <= cfg.error_delta):
+        return False, 'adequately sampled error delta required; starvation is advisory only'
+    return True, 'adequately sampled error-rate rollback'
 
 
 def _positive_int(value: str) -> int:
@@ -121,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-requests", type=_positive_int, default=30)
     parser.add_argument("--error-delta", type=_error_delta, default=0.10)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument('--rollout-started-at', type=rollout_timestamp)
+    parser.add_argument('--confirm-comparable-window', action='store_true')
     args = parser.parse_args(argv)
 
     gateway_url = os.getenv("GATEWAY_URL", "http://localhost:8000").rstrip("/")
@@ -143,31 +160,37 @@ def main(argv: list[str] | None = None) -> int:
         for model in models:
             grouped.setdefault(model["name"], []).append(model)
 
-        model_pairs = [
-            pair
-            for name in sorted(grouped)
-            if (pair := select_stable_and_canary(grouped[name])) is not None
-        ]
+        model_pairs = []
+        for name in sorted(grouped):
+            try:
+                pair = select_stable_and_canary(grouped[name])
+            except AmbiguousVersions:
+                print(json.dumps({'model': name, 'decision': 'hold', 'applied': False,
+                                  'reason': 'ambiguous or malformed versions require operator remediation'}))
+                continue
+            if pair:
+                model_pairs.append(pair)
         query_pairs = [
             pair for pair in model_pairs if pair[1]["canary_percent"] > 0
         ]
-        stats_by_model = (
-            query_model_stats(
+        metrics_available = True
+        try:
+            stats_by_model = query_model_stats(
                 query_pairs,
                 args.window_min,
                 os.getenv("CLICKHOUSE_HOST", "clickhouse"),
                 clickhouse_port,
-            )
-            if query_pairs
-            else {}
-        )
+            ) if query_pairs else {}
+        except Exception:
+            metrics_available = False
+            stats_by_model = {}
 
         output = []
         for stable_model, canary_model in model_pairs:
             if canary_model["canary_percent"] == 0:
                 stable_stats, canary_stats = Stats(0, 0.0), Stats(0, 0.0)
             else:
-                stable_stats, canary_stats = stats_by_model[canary_model["name"]]
+                stable_stats, canary_stats = stats_by_model.get(canary_model["name"], (Stats(0, 0.0), Stats(0, 0.0)))
             decision, reason = decide(
                 stable_stats,
                 canary_stats,
@@ -175,7 +198,26 @@ def main(argv: list[str] | None = None) -> int:
                 Config(args.min_requests, args.error_delta),
             )
             applied = False
-            if args.apply and decision == "rollback":
+            eligible, apply_reason = apply_eligibility(
+                stable_stats, canary_stats, canary_model['canary_percent'],
+                Config(args.min_requests, args.error_delta), args.rollout_started_at,
+                args.window_min, args.confirm_comparable_window, datetime.now(timezone.utc))
+            if not metrics_available:
+                eligible, apply_reason = False, 'metrics unavailable; no write'
+            if args.apply and decision == "rollback" and eligible:
+                fresh = http.get(f'{gateway_url}/v1/models')
+                fresh.raise_for_status()
+                try:
+                    pair = select_stable_and_canary([m for m in fresh.json() if m['name'] == canary_model['name']])
+                except AmbiguousVersions:
+                    pair = None
+                fields = ('id', 'version', 'status', 'canary_percent')
+                unchanged = pair is not None and all(
+                    all(old[field] == new[field] for field in fields)
+                    for old, new in zip((stable_model, canary_model), pair))
+                if not unchanged:
+                    eligible, apply_reason = False, 'model pair changed; no write'
+            if args.apply and decision == 'rollback' and eligible:
                 patch = http.patch(
                     f"{gateway_url}/v1/models/{canary_model['id']}",
                     json={"canary_percent": 0},
@@ -198,6 +240,10 @@ def main(argv: list[str] | None = None) -> int:
                     "decision": decision,
                     "reason": reason,
                     "applied": applied,
+                    'eligible': eligible,
+                    'apply_state': 'eligible' if eligible else 'hold',
+                    'apply_reason': apply_reason,
+                    'evidence_limits': 'Completions include pins, omit unfinished work and may lose metrics; final read/PATCH race remains.',
                 }
             )
 

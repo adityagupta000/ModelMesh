@@ -85,8 +85,12 @@ These endpoints are Compose service names. In Kubernetes the same names resolve 
 
 | File                                                | Does                                                                     | Idempotent? |
 | --------------------------------------------------- | ------------------------------------------------------------------------ | ----------- |
-| `migrations/003_add_supports_streaming.sql`         | Adds `supports_streaming`; sets it true for `asr` v1                     | Yes         |
+| `migrations/003_add_supports_streaming.sql`         | Adds `supports_streaming`; historically sets it true for `asr` v1 | DDL repeats safely; UPDATE overwrites customization |
 | `migrations/004_canary_percent_and_constraints.sql` | Adds `canary_percent NOT NULL DEFAULT 0` and the three CHECK constraints | Yes         |
+
+P09 adds no SQL migration or database version-regex constraint. Canonical new versions (ASCII `v0` or `v` followed by a nonzero decimal integer, maximum 32 characters), merged destination validation and numeric-alias conflict checks are application rules. SQL retains exact `(name, version)` uniqueness and protocol/status/percentage constraints. Inventory legacy labels before upgrading; preserve IDs and require explicit operator remediation for ambiguous active numeric pairs. Exact legacy pins remain readable.
+
+The guarded test runner skips historical 003 when the column already exists. On an older schema without the column, it applies the original migration once. Never manually replay its data UPDATE on customized seed rows: an ASR v1 `supports_streaming=false` setting must remain false. Existing initialized volumes are not reinitialized. Registry writes lock merged updates transactionally; registration uses conflict-aware INSERT and per-name serialization. No unrelated rows are merged, renamed or deleted. See [Registry and canary](registry-and-canary.md#upgrade-and-rollback) for upgrade and rollback limitations.
 
 Verified: applying both on top of a database built from `init.sql` produced only "already exists, skipping" notices and no errors. A database that predates migration 004 makes `GET /v1/models` fail with `KeyError: 'canary_percent'`.
 

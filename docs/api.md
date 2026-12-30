@@ -90,16 +90,16 @@ Unknown: `404 {"detail": "Unknown model"}`. Disabled models are still listed, wi
 
 | Field            | Rule                                   |
 | ---------------- | -------------------------------------- |
-| `version`        | Must match `^v\d+$` (default `v1`)     |
+| `version`        | ASCII canonical `v0` or `v[1-9][0-9]*`, max 32 characters (default `v1`)     |
 | `protocol`       | `http` or `grpc`                       |
 | `canary_percent` | 0 to 100                               |
-| `endpoint`       | Any string; **not validated as a URL** |
+| `endpoint`       | Exact approved HTTP(S) inference URL or gRPC host:port |
 
-Errors: `403 {"detail": "Admin key required"}` for a non-admin key; `409 {"detail": "Model doc-ocr:v2 already registered"}`; `422` for a bad version, protocol or percentage.
+Errors: `403 {"detail": "Admin key required"}` for a non-admin key; `409 {"detail": "Model version already registered"}`; `422` for a bad version, protocol or percentage.
 
 ### `PATCH /v1/models/{model_id}` (admin)
 
-Any of `worker_name`, `protocol`, `endpoint`, `status` (`active` or `disabled`), `supports_streaming`, `canary_percent`, `description`. `200` → `{ "status": "updated" }`. Invalid values return `422` (for example `"Input should be 'http' or 'grpc'"`). Null values are ignored, so a description cannot be cleared; `name` and `version` cannot be changed. An unknown ID returns `404`.
+Any of `worker_name`, `protocol`, `endpoint`, `status` (`active` or `disabled`), `supports_streaming`, `canary_percent`, `description`. `200` → `{ "status": "updated" }`. Invalid values return `422` (for example `"Input should be 'http' or 'grpc'"`). Omitted fields are unchanged. Explicit null clears description and is rejected for other fields. The merged record is locked and validated transactionally; `name` and `version` cannot be changed. An unknown or deleted ID returns `404`; malformed UUIDs return `422`.
 
 ### `DELETE /v1/models/{model_id}` (admin)
 
@@ -420,3 +420,6 @@ identities were checked before/after. An oversized socket frame actually closed
 at the transport with 1009 and no JSON error. Missing authentication actually
 closed with 4401 after 5.005 seconds. These are single local correctness/smoke
 observations, not transport benchmarks, accuracy results or capacity guarantees.
+
+
+Registry destinations must be explicitly approved through `MODEL_MESH_WORKER_ENDPOINTS`; add the custom worker in the registration example before using it. Defaults match the internal HTTP inference paths and gRPC port 50051 of both built-in services. Credentials, fragments, queries and incompatible protocol/endpoint combinations are rejected. Registration records metadata; it does not deploy weights or consumers. Database failures return sanitized 503 responses. See [Registry and canary](registry-and-canary.md) for legacy aliases, exact pins, disabled-only models, idempotent replay and the manual guard.
