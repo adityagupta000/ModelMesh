@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import redis as sync_redis
 from helpers import load_module_from_path
-from queue_store import admit_job, read_job, stream_key, group_name, DEADLINES, PAYLOAD_BYTES, DLQ
+from queue_store import admit_job, read_job, stream_key, group_name, retry_key, DEADLINES, PAYLOAD_BYTES, DLQ
 
 @pytest.fixture(params=["doc", "asr"])
 def consumer_module(request, monkeypatch):
@@ -40,7 +40,8 @@ def consumer_module(request, monkeypatch):
     # Patch only this consumer's dependencies: a gateway lifespan may already
     # be running on the same event loop during the complete suite.
     monkeypatch.setattr(module.consumer, "asyncio", SimpleNamespace(
-        sleep=asyncio.sleep, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError))
+        sleep=asyncio.sleep, to_thread=asyncio.to_thread, create_task=asyncio.create_task,
+        wait=asyncio.wait, shield=asyncio.shield, CancelledError=asyncio.CancelledError))
     return module.consumer, inference
 
 def _model_name(module):
@@ -124,6 +125,15 @@ async def resolved(redis, consumer, job, group):
     return await read_job(redis, job, "owner")
 
 
+async def advance_retry(redis, consumer, entry, expected_delay):
+    due = await redis.zscore(retry_key(consumer.WORKER_NAME), entry)
+    seconds, micros = await redis.time()
+    remaining = due - (seconds * 1000 + micros // 1000)
+    assert expected_delay * 1000 - 1000 <= remaining <= expected_delay * 1000
+    await redis.zadd(retry_key(consumer.WORKER_NAME), {entry: 1})
+    assert await consumer._due_once(redis, group_name(consumer.WORKER_NAME))
+
+
 @pytest.mark.asyncio(scope="session")
 async def test_permanent_value_error_is_failed_without_sleep(consumer_module, redis_client, monkeypatch):
     consumer, inference = consumer_module
@@ -146,21 +156,18 @@ async def test_permanent_value_error_is_failed_without_sleep(consumer_module, re
 async def test_transient_runtime_error_reaches_real_failed_status(consumer_module, redis_client, monkeypatch):
     consumer, inference = consumer_module
     _inference_function(inference).side_effect = RuntimeError("boom password=private")
-    metric, waits = MagicMock(), []
+    metric = MagicMock()
     monkeypatch.setattr(consumer, "log_metric", metric)
     job, group, entry, fields = await accepted(redis_client, consumer)
 
-    async def wait(delay):
-        waits.append(delay)
+    await consumer.process_entry(redis_client, group, entry, fields)
+    for delay in (2, 4, 8):
         assert await redis_client.xlen(consumer.STREAM) == 1
         assert (await redis_client.xpending(consumer.STREAM, group))["pending"] == 1
         assert await redis_client.zcard(DEADLINES) == 1
-
-    monkeypatch.setattr(consumer.asyncio, "sleep", wait)
-    await consumer.process_entry(redis_client, group, entry, fields)
+        await advance_retry(redis_client, consumer, entry, delay)
     state = await resolved(redis_client, consumer, job, group)
     assert state == {"job_id": job, "status": "failed", "error": "Inference failed"}
-    assert waits == [2, 4, 8]
     assert _inference_function(inference).call_count == 4
     diagnostic = (await redis_client.xrange(DLQ))[0][1]
     assert diagnostic[b"reason"] == b"retry_exhausted"
@@ -221,6 +228,8 @@ async def test_transient_failures_log_only_one_terminal_error(consumer_module, r
     monkeypatch.setattr(consumer.asyncio, "sleep", AsyncMock())
     job, group, entry, fields = await accepted(redis_client, consumer)
     await consumer.process_entry(redis_client, group, entry, fields)
+    for delay in (2, 4, 8):
+        await advance_retry(redis_client, consumer, entry, delay)
     await consumer.process_entry(redis_client, group, entry, fields)
     metric.assert_called_once()
     assert metric.call_args.args[:6] == (job, "model-1", _model_name(consumer), "v1", consumer.WORKER_NAME, "error")
@@ -233,13 +242,12 @@ async def test_transient_failures_log_only_one_terminal_error(consumer_module, r
 async def test_transient_retry_then_success_logs_only_success(consumer_module, redis_client, monkeypatch):
     consumer, inference = consumer_module
     _inference_function(inference).side_effect = [RuntimeError("temporary"), {"text": "ok"}]
-    metric, sleep = MagicMock(), AsyncMock()
+    metric = MagicMock()
     monkeypatch.setattr(consumer, "log_metric", metric)
-    monkeypatch.setattr(consumer.asyncio, "sleep", sleep)
     job, group, entry, fields = await accepted(redis_client, consumer)
     await consumer.process_entry(redis_client, group, entry, fields)
+    await advance_retry(redis_client, consumer, entry, 2)
     await consumer.process_entry(redis_client, group, entry, fields)
-    sleep.assert_awaited_once_with(2)
     metric.assert_called_once()
     assert metric.call_args.args[:6] == (job, "model-1", _model_name(consumer), "v1", consumer.WORKER_NAME, "success")
     assert metric.call_args.args[6] >= 0
@@ -257,7 +265,8 @@ async def test_invalid_whisper_audio_fails_without_retry(monkeypatch, redis_clie
     consumer = load_module_from_path("asr_consumer_invalid_audio", "workers/asr/consumer.py",
         stubs={"inference": inference, "shared.metrics": SimpleNamespace(log_metric=metric)}, monkeypatch=monkeypatch).consumer
     monkeypatch.setattr(consumer, "asyncio", SimpleNamespace(
-        sleep=asyncio.sleep, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError))
+        sleep=asyncio.sleep, to_thread=asyncio.to_thread, create_task=asyncio.create_task,
+        wait=asyncio.wait, shield=asyncio.shield, CancelledError=asyncio.CancelledError))
     sleep = AsyncMock(side_effect=AssertionError("permanent input must not retry"))
     monkeypatch.setattr(consumer.asyncio, "sleep", sleep)
     job, group, entry, fields = await accepted(redis_client, consumer, b"not a wav file")
@@ -278,14 +287,15 @@ async def test_consumer_maintenance_runs_by_elapsed_time(consumer_module, monkey
     reclaim, lag = AsyncMock(), AsyncMock()
     monkeypatch.setattr(consumer, "reclaim_stale", reclaim)
     monkeypatch.setattr(consumer, "log_consumer_lag", lag)
+    monkeypatch.setattr(consumer, "_due_once", AsyncMock(return_value=False))
     if consumer.preload is not None:
         monkeypatch.setattr(consumer, "preload", MagicMock())
-    clock = iter([100.0, 110.0, 130.0, 130.0])
-    monkeypatch.setattr(consumer, "time", SimpleNamespace(monotonic=lambda: next(clock)))
-    await consumer.consume_loop()
-    assert all(call.kwargs["block"] == 5000 for call in redis.xreadgroup.await_args_list)
+    ticks = iter([100.0, 110.0, 130.0, 130.0])
+    monkeypatch.setattr(consumer, "time", SimpleNamespace(monotonic=lambda: next(ticks, 130.0)))
+    await asyncio.wait_for(consumer.consume_loop(), 0.5)
+    assert all(0 < call.kwargs["block"] <= 500 for call in redis.xreadgroup.await_args_list)
     assert all(call.args[2] == {consumer.STREAM: ">"} for call in redis.xreadgroup.await_args_list)
-    assert lag.await_count == 1 and reclaim.await_count == 2
+    assert lag.await_count == 1 and reclaim.await_count >= 1
     redis.aclose.assert_awaited_once()
 
 
@@ -293,14 +303,15 @@ async def test_consumer_maintenance_runs_by_elapsed_time(consumer_module, monkey
 async def test_reclaim_stale_processes_claimed_entries_and_acks_deleted_ids(consumer_module, monkeypatch):
     consumer, _ = consumer_module
     redis = AsyncMock()
+    redis.zscore.return_value = None
     fields = {b"job_id": b"claimed-job", b"worker_name": consumer.WORKER_NAME.encode()}
     redis.xautoclaim.side_effect = [(b"2-0", [(b"1-0", fields)], [b"deleted-0"]), (b"0-0", [], [])]
     process = AsyncMock()
     monkeypatch.setattr(consumer, "process_entry", process)
     await consumer.reclaim_stale(redis, "group")
-    assert redis.xautoclaim.await_count == 2
+    assert redis.xautoclaim.await_count == 1
     process.assert_awaited_once_with(redis, "group", b"1-0", fields)
-    redis.xack.assert_awaited_once_with(consumer.STREAM, "group", b"deleted-0")
+    redis.xack.assert_not_awaited()  # Redis 7 deleted-ID reports are not successes
 
 
 @pytest.mark.asyncio(scope="session")
@@ -350,3 +361,32 @@ async def test_binary_payload_reaches_each_worker_inference_unchanged(consumer_m
     await consumer.process_entry(redis_client, group, entry, fields)
     _inference_function(inference).assert_called_once_with(payload)
     assert (await resolved(redis_client, consumer, job, group))["result"] == {"text": "binary preserved"}
+
+
+@pytest.mark.asyncio(scope="session")
+async def test_healthy_job_runs_before_failed_jobs_first_retry(consumer_module, redis_client):
+    consumer, inference = consumer_module
+    calls = []
+    def run(payload):
+        calls.append(payload)
+        if payload == b"fail":
+            raise RuntimeError("injected")
+        return {"text": "healthy"}
+    consumer.infer = run
+    first, group, first_entry, first_fields = await accepted(redis_client, consumer, b"fail")
+    second = str(uuid.uuid4())
+    await admit_job(redis_client, second, "owner", consumer.WORKER_NAME, "model-1",
+                    _model_name(consumer), "v1", "key", b"healthy")
+    second_entry, second_fields = (await redis_client.xreadgroup(
+        group, consumer.CONSUMER, {consumer.STREAM: ">"}, count=1))[0][1][0]
+    await consumer.process_entry(redis_client, group, first_entry, first_fields)
+    due = await redis_client.zscore(retry_key(consumer.WORKER_NAME), first_entry)
+    assert due is not None
+    await consumer.process_entry(redis_client, group, second_entry, second_fields)
+    seconds, micros = await redis_client.time()
+    assert seconds * 1000 + micros // 1000 < due
+    assert calls == [b"fail", b"healthy"]
+    assert (await read_job(redis_client, second, "owner"))["status"] == "success"
+    assert (await read_job(redis_client, first, "owner"))["status"] == "processing"
+    assert await redis_client.zcard(DEADLINES) == 1
+    assert (await redis_client.xpending(consumer.STREAM, group))["pending"] == 1
