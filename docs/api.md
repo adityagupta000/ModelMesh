@@ -1,22 +1,22 @@
 # API
 
-The gateway's HTTP and WebSocket contract. Historical examples were captured from a running gateway; the queue admission/deadline examples below describe the current contract and are exercised by Redis-backed HTTP integration tests. Identifiers are shortened (`…`) and tokens truncated; nothing else is edited. FastAPI also serves interactive documentation at `/docs`, `/redoc` and `/openapi.json`, **without authentication**.
+The gateway's HTTP and WebSocket contract. Examples are schematic, not captured outputs; identifiers and credentials are placeholders. Source contracts are [main.py](../gateway/main.py), [schemas.py](../gateway/schemas.py) and [inference.proto](../inference.proto). FastAPI serves `/docs`, `/redoc` and `/openapi.json` without authentication.
 
-| Endpoint                                  | Auth            | Purpose                                |
-| ----------------------------------------- | --------------- | -------------------------------------- |
-| `POST /v1/auth/register`                  | none            | Create a user                          |
-| `POST /v1/auth/login`                     | none            | Get a JWT                              |
-| `POST /v1/auth/api-keys`                  | JWT             | Create an API key                      |
-| `GET /v1/auth/api-keys` | JWT | List owned key metadata |
-| `DELETE /v1/auth/api-keys/{key_id}` | JWT | Revoke an owned non-admin key |
-| `GET /v1/models`, `GET /v1/models/{name}` | **none**        | List or read models (internals hidden) |
-| `POST /v1/models`                         | admin API key   | Register a model version               |
-| `PATCH /v1/models/{model_id}`             | admin API key   | Update a model version                 |
-| `DELETE /v1/models/{model_id}`            | admin API key   | Disable a model version                |
-| `POST /v1/infer/{model_name}`             | API key         | Submit an asynchronous job             |
-| `GET /v1/jobs/{job_id}`                   | API key         | Poll a job                             |
+| Endpoint                                  | Auth                                | Purpose                                |
+| ----------------------------------------- | ----------------------------------- | -------------------------------------- |
+| `POST /v1/auth/register`                  | none                                | Create a user                          |
+| `POST /v1/auth/login`                     | none                                | Get a JWT                              |
+| `POST /v1/auth/api-keys`                  | JWT                                 | Create an API key                      |
+| `GET /v1/auth/api-keys`                   | JWT                                 | List owned key metadata                |
+| `DELETE /v1/auth/api-keys/{key_id}`       | JWT                                 | Revoke an owned non-admin key          |
+| `GET /v1/models`, `GET /v1/models/{name}` | **none**                            | List or read models (internals hidden) |
+| `POST /v1/models`                         | admin API key                       | Register a model version               |
+| `PATCH /v1/models/{model_id}`             | admin API key                       | Update a model version                 |
+| `DELETE /v1/models/{model_id}`            | admin API key                       | Disable a model version                |
+| `POST /v1/infer/{model_name}`             | API key                             | Submit an asynchronous job             |
+| `GET /v1/jobs/{job_id}`                   | API key                             | Poll a job                             |
 | `WS /v1/ws/infer/{model_name}`            | API key (first frame; legacy query) | Direct inference over a WebSocket      |
-| `GET /health`, `GET /ready`               | none            | Liveness and readiness                 |
+| `GET /health`, `GET /ready`               | none                                | Liveness and readiness                 |
 
 ## Conventions
 
@@ -25,7 +25,7 @@ The gateway's HTTP and WebSocket contract. Historical examples were captured fro
 - Errors use FastAPI's shape: `{ "detail": "<message>" }`, or for validation errors (`422`) `{ "detail": [ { "type", "loc", "msg", … } ] }`.
 - **Two credentials:**
   - A **JWT** (24 hours, HS256) from `/v1/auth/login`. It protects creation, listing and self-revocation under `/v1/auth/api-keys`.
-  - An **API key** (random, shown once) sent as `Authorization: Bearer <key>`. It is accepted by everything else. Admin routes need a key with `is_admin = true`, which can only be set in the database ([Data stores](data-stores.md#making-a-key-an-administrator)).
+  - An **API key** (random, shown once) sent as `Authorization: Bearer <key>`. It protects inference and job polling; public routes require no credential. Admin routes need a key with `is_admin = true`, which can only be set in the database ([Data stores](data-stores.md#making-a-key-an-administrator)).
 - The app sets no security headers (no `nosniff`, framing, CSP or HSTS).
 
 ## Authentication
@@ -40,13 +40,13 @@ The gateway's HTTP and WebSocket contract. Historical examples were captured fro
 
 ### `POST /v1/auth/login`
 
-Same body. `200` → `{ "access_token": "eyJhbGciOiJI…", "token_type": "bearer" }`. Wrong credentials: `401 {"detail": "Invalid credentials"}`. Login has an independent immediate-peer fixed-window limit (demo default 30/minute).
+Same body. `200` → `{ "access_token": "<signed-jwt>", "token_type": "bearer" }`. Wrong credentials: `401 {"detail": "Invalid credentials"}`. Login has an independent immediate-peer fixed-window limit (demo default 30/minute).
 
 ### `POST /v1/auth/api-keys`
 
 Send `Authorization: Bearer <JWT>` and optionally `{ "rate_limit_per_min": 100 }` (default 60, allowed 1 to 1000).
 
-`200` → `{ "key": "iMhjy9…", "rate_limit_per_min": 100 }`. **The raw key is returned once**; only its SHA-256 is stored. A value outside 1 to 1000 returns `422` (`"Input should be less than or equal to 1000"`). A missing or invalid token returns `401 {"detail": "Missing or invalid Authorization header"}`.
+`200` → `{ "key": "<api-key-returned-once>", "rate_limit_per_min": 100 }`. **The raw key is returned once**; only its SHA-256 is stored. A value outside 1 to 1000 returns `422` (`"Input should be less than or equal to 1000"`). A missing or invalid token returns `401 {"detail": "Missing or invalid Authorization header"}`.
 
 The tunable demo default allows 5 active keys per user; an atomic count under a user-row lock returns 409 when full. Revoked keys do not consume a slot. Existing over-cap users retain their keys but cannot add more until below the configured cap. A signed JWT for a missing user returns 401.
 
@@ -77,9 +77,9 @@ Unknown: `404 {"detail": "Unknown model"}`. Disabled models are still listed, wi
 {
   "name": "doc-ocr",
   "version": "v2",
-  "worker_name": "doc-ocr-worker-v2",
+  "worker_name": "doc-ocr-worker",
   "protocol": "http",
-  "endpoint": "http://doc-ocr-worker-v2:8001/infer",
+  "endpoint": "http://doc-ocr-worker:8001/infer",
   "supports_streaming": false,
   "canary_percent": 0,
   "description": "candidate"
@@ -88,12 +88,12 @@ Unknown: `404 {"detail": "Unknown model"}`. Disabled models are still listed, wi
 
 `200` → `{ "id": "…", "status": "registered" }`.
 
-| Field            | Rule                                   |
-| ---------------- | -------------------------------------- |
-| `version`        | ASCII canonical `v0` or `v[1-9][0-9]*`, max 32 characters (default `v1`)     |
-| `protocol`       | `http` or `grpc`                       |
-| `canary_percent` | 0 to 100                               |
-| `endpoint`       | Exact approved HTTP(S) inference URL or gRPC host:port |
+| Field            | Rule                                                                     |
+| ---------------- | ------------------------------------------------------------------------ |
+| `version`        | ASCII canonical `v0` or `v[1-9][0-9]*`, max 32 characters (default `v1`) |
+| `protocol`       | `http` or `grpc`                                                         |
+| `canary_percent` | 0 to 100                                                                 |
+| `endpoint`       | Exact approved HTTP(S) inference URL or gRPC host:port                   |
 
 Errors: `403 {"detail": "Admin key required"}` for a non-admin key; `409 {"detail": "Model version already registered"}`; `422` for a bad version, protocol or percentage.
 
@@ -137,21 +137,21 @@ Order of checks (this matters for which error you see and what counts against yo
 4. Optional retained idempotent replay, then model lookup (`404`, `503`).
 5. Atomic admission. A body-envelope rejection can precede authentication/parsing.
 
-| Status | `detail`                                                                                                                                                              |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 401    | `Missing or invalid Authorization header` or `Invalid or revoked API key`                                                                                             |
-| 404    | `Unknown model` (also for an unknown `?version=`)                                                                                                                     |
-| 413    | `Upload exceeds maximum allowed size` (limit `MAX_UPLOAD_BYTES`, default 10 MiB; bounded before multipart parsing, plus an exact file check)                                                    |
-| 422    | Missing `file` field                                                                                                                                                  |
-| 429    | `Rate limit exceeded` (`Retry-After` reflects exceeded remaining windows)                                                                                                        |
-| 503 | `Model is currently disabled`, definite queue refusal/unavailability, or an explicitly unknown acceptance outcome (see below) |
-| 500 | Unexpected programming failures; anticipated Redis quota/admission/read failures are sanitized 503s |
+| Status | `detail`                                                                                                                                     |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | `Missing or invalid Authorization header` or `Invalid or revoked API key`                                                                    |
+| 404    | `Unknown model` (also for an unknown `?version=`)                                                                                            |
+| 413    | `Upload exceeds maximum allowed size` (limit `MAX_UPLOAD_BYTES`, default 10 MiB; bounded before multipart parsing, plus an exact file check) |
+| 422    | Missing `file` field                                                                                                                         |
+| 429    | `Rate limit exceeded` (`Retry-After` reflects exceeded remaining windows)                                                                    |
+| 503    | `Model is currently disabled`, definite queue refusal/unavailability, or an explicitly unknown acceptance outcome (see below)                |
+| 500    | Unexpected programming failures; anticipated Redis quota/admission/read failures are sanitized 503s                                          |
 
 Only committed acceptance returns the successful JSON above. A definite capacity
 refusal returns HTTP 503 with `Retry-After: 1`, for example:
 
 ```json
-{"detail": "Queue capacity reached; try again later"}
+{ "detail": "Queue capacity reached; try again later" }
 ```
 
 Memory risk uses `Queue temporarily unavailable: insufficient safe capacity`;
@@ -207,20 +207,20 @@ authentication and set it false after migrating clients. Query values may remain
 in browser/proxy history despite gateway log redaction. Neither method encrypts
 the connection; TLS requires a separately configured terminating layer.
 
-| Rejection | Close code | Safe error object |
-| --- | --- | --- |
-| Missing, invalid or revoked credential / malformed auth | 4401 | `Authentication failed` |
-| Unknown model/version | 4404 | `Unknown model` |
-| Shared quota exceeded | 4429 | `Rate limit exceeded`, plus numeric `retry_after` seconds |
-| Disabled model / unavailable dependency | 4503 | `Inference service unavailable` |
-| File or cumulative input too large | 1009 | `Input limit exceeded` |
-| Invalid/empty/nonbinary data | 1007 | `Invalid input data` |
-| Idle/result wait expires | 1008 | `Inference connection timed out` |
-| Unexpected worker failure / worker deadline | 1011 | `Inference failed` / `Inference timed out` |
+| Rejection                                               | Close code | Safe error object                                         |
+| ------------------------------------------------------- | ---------- | --------------------------------------------------------- |
+| Missing, invalid or revoked credential / malformed auth | 4401       | `Authentication failed`                                   |
+| Unknown model/version                                   | 4404       | `Unknown model`                                           |
+| Shared quota exceeded                                   | 4429       | `Rate limit exceeded`, plus numeric `retry_after` seconds |
+| Disabled model / unavailable dependency                 | 4503       | `Inference service unavailable`                           |
+| File or cumulative input too large                      | 1009       | `Input limit exceeded`                                    |
+| Invalid/empty/nonbinary data                            | 1007       | `Invalid input data`                                      |
+| Idle/result wait expires                                | 1008       | `Inference connection timed out`                          |
+| Unexpected worker failure / worker deadline             | 1011       | `Inference failed` / `Inference timed out`                |
 
 An oversized frame can be closed by Uvicorn before the application receives it,
 with transport code 1009 and no JSON error. Disconnects do not trigger another
-send or close. Unary gRPC and worker HTTP use 30-second deadlines; gRPC streaming
+send or close. Unary gRPC uses a 30-second RPC deadline; worker HTTP uses HTTPX 30-second per-operation timeouts, not a single total-request deadline. gRPC streaming
 uses 60 seconds. The gateway result wait is bounded at 65 seconds. Reference
 clients allow 10 seconds for ready and 70 seconds for the final response. Client
 disconnect cancels the gateway call; it does **not** prove native inference stopped.
@@ -291,9 +291,9 @@ that memory cost.
 
 ## Rate limiting
 
-Per API key, a **fixed 60-second window** that starts at the key's first request and is not extended by later ones. The counter increments atomically (`SET … NX EX 60` then `INCR`, in one transaction). Exceeding `rate_limit_per_min` returns `429`. Notes:
+Per API key, a **fixed 60-second window** that starts at the key's first request and is not extended by later ones. The counter increments atomically (Lua `INCR`, `PTTL` and conditional `PEXPIRE` on key/user counters in one isolated script). Exceeding `rate_limit_per_min` returns `429`. Notes:
 
-- Rate-limited, unknown-model and oversize requests all still count.
+- Requests reaching the limiter count, including later routing/file-size refusals; body-envelope or parsing rejection can occur before the limiter.
 - A burst at the end of one window and the start of the next can reach twice the limit.
 - A 429 sends `Retry-After` from the longest exceeded remaining window, rounded up to at least one second; no `X-RateLimit-*` headers are sent.
 - Anticipated Redis quota-write failures return sanitized 503 with Retry-After; there is no fail-open. This is availability/backpressure, not a quota 429.
@@ -301,16 +301,16 @@ Per API key, a **fixed 60-second window** that starts at the key's first request
 
 ## Limits
 
-| Limit                                             | Value                                                   |
-| ------------------------------------------------- | ------------------------------------------------------- |
-| Upload size (REST and WebSocket)                  | `MAX_UPLOAD_BYTES`, default 10,485,760                  |
-| `rate_limit_per_min`                              | 1 to 1000 per key                                       |
-| Password length                                   | at least 8 characters, at most 72 UTF-8 bytes (new registrations) |
-| JWT lifetime                                      | 24 hours                                                |
-| Job state lifetime | Active deadline defaults to 3,600 s; terminal owner/state retained together for 7,200 s from publication |
-| Active queue capacity | Default 10,000 across worker streams, plus atomic payload-byte and measured memory safeguards |
-| gRPC call timeout                                 | 30 s (`Predict`), 60 s (`PredictStream`)                |
-| HTTP call from gateway to worker (WebSocket path) | 30 s                                                    |
+| Limit                                             | Value                                                                                                    |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Upload size (REST and WebSocket)                  | `MAX_UPLOAD_BYTES`, default 10,485,760                                                                   |
+| `rate_limit_per_min`                              | 1 to 1000 per key                                                                                        |
+| Password length                                   | at least 8 characters, at most 72 UTF-8 bytes (new registrations)                                        |
+| JWT lifetime                                      | 24 hours                                                                                                 |
+| Job state lifetime                                | Active deadline defaults to 3,600 s; terminal owner/state retained together for 7,200 s from publication |
+| Active queue capacity                             | Default 10,000 across worker streams, plus atomic payload-byte and measured memory safeguards            |
+| gRPC call timeout                                 | 30 s (`Predict`), 60 s (`PredictStream`)                                                                 |
+| HTTP call from gateway to worker (WebSocket path) | 30 s                                                                                                     |
 
 ## Quirks worth knowing
 
@@ -353,13 +353,12 @@ binding expires, the same key can create new work. Avoid changing keys merely
 because a response was interrupted. This protects submission; model execution
 may still repeat after crashes.
 
-
 ## Account policy and key rotation
 
 These are configurable positive integer **demo policy defaults**, rather than
 universal security recommendations: `MAX_ACTIVE_KEYS_PER_USER=5`,
 `USER_INFER_RPM=1000`, `REGISTER_RPM=10`, `LOGIN_RPM=30`. Invalid settings fail
-startup. Inference retains the key's 1�1,000/minute limit and also charges its
+startup. Inference retains the key's 1–1,000/minute limit and also charges its
 owner in the same atomic Redis operation. Every submission attempt reaching
 the limiter counts, including idempotent replays and later refusals. Job polling
 does not consume the submission bucket. Creating more keys cannot increase the
@@ -373,7 +372,7 @@ forwarded headers; the supplied Compose/Kubernetes gateway command disables
 proxy-header rewriting. A reverse proxy may group its clients into one peer.
 Anticipated Redis failures fail closed with a generic 503; auth database outages
 also return a generic 503. WebSocket limiter failures send a sanitized error
-frame; final WebSocket close-code policy is outside this change.
+frame; the close-code table above describes the current policy.
 
 `GET /v1/auth/api-keys` requires a JWT and returns only that owner's key IDs,
 creation dates (possibly null for legacy rows), per-key rates and revoked flags.
@@ -388,38 +387,43 @@ unused key first; revocation takes effect on the next lookup. The raw key is
 shown only at creation. JWT signing-secret rotation invalidates existing JWTs
 but does not revoke API keys.
 
-## Direct-path verification snapshot
+## Source and verification map
 
-On the isolated local PostgreSQL 16.16 / Redis 7.4.12 stack with Python 3.11.18,
-the complete suite passed 371 tests in 74.96 seconds and the focused direct,
-authentication, quota, queue, recovery and idempotency modules passed 299 tests
-in 67.72 seconds, with zero failures/skips or pytest warnings. Run
-`bash scripts/test_stack.sh prepare`, then `source scripts/test_stack.sh env`
-in a subshell and `python -m pytest -q`; run the seven direct modules listed in
-the test directory separately for focused diagnosis. The 6 MiB unary regression
-uses real gRPC transport and a controlled payload-size service, not real ASR of
-that large file. Deadline/concurrency tests use event-controlled model substitutes.
+| Contract                              | Source / tests                                                                                                                                                          | Side effects and retention                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Register/login                        | `main.register`, `main.login`, `UserCreate`, `LoginRequest`; [account tests](../tests/test_account_limits.py) and [auth tests](../tests/test_auth.py)                   | Auth quota; registration inserts one user; login returns JWT, no session row.                          |
+| Key issue/list/revoke                 | `issue_api_key`, `owned_api_keys`, `revoke_owned_api_key`; account tests                                                                                                | SQL keys persist until operator removal; revoked flag takes effect at next lookup. No inference quota. |
+| Public models / administrative writes | `list_models_endpoint`, `get_model_endpoint`, `register_model_endpoint`, `update_model_endpoint`, `disable_model_endpoint`; [registry tests](../tests/test_registry.py) | SQL registry mutations persist; DELETE disables. Registration alone deploys nothing.                   |
+| Submit and replay                     | `infer`; [idempotency tests](../tests/test_idempotency.py), [queue lifecycle tests](../tests/test_queue_lifecycle.py)                                                   | Key/user quota, payload/reservation/stream entry, optional binding; retention as above.                |
+| Poll                                  | `get_job_status`, `read_job`; queue lifecycle tests                                                                                                                     | Owner read can resolve overdue state; no infer-quota charge. No separate result endpoint.              |
+| Health / readiness                    | `health`, `ready`; [gateway tests](../tests/test_gateway.py)                                                                                                            | No authentication or inference quota; readiness probes SQL and Redis.                                  |
+| WebSocket                             | `ws_infer`, `route_request`; [socket tests](../tests/test_websocket.py)                                                                                                 | One quota charge; direct worker call; no queued retention or replay.                                   |
 
-Separate real model checks used the generated 13,308-byte HELLO JPEG and
-64,044-byte two-second silence WAV. Worker HTTP and unary gRPC succeeded for both;
-valid inputs padded to exactly 10,485,760 bytes succeeded over worker HTTP.
-Gateway WebSockets succeeded for both models through both HTTP and gRPC backends.
-The HTML script ran against real WebSockets with a minimal DOM/FileReader adapter;
-visual browser layout was not exercised. Real ASR returned empty text for silence.
-Two independent ASR chunks produced two replies with final flags false/true.
-Temporary-file inventories were unchanged afterward. Real ffprobe/FFmpeg accepted
-a two-second fixture at a two-second configured cap and rejected it at 1.9999375
-seconds, including a metadata-hidden fallback trial. Real Pillow/OpenCV accepted
-16,000,000 pixels and rejected 16,004,000; model execution was substituted for
-these large uniform-image boundary cases.
+Authentication/dependency failures can add 401/503 to protected routes. Validation failures are 422; registry writes additionally enforce admin 403. The model-detail query is `version` defaulting to `v1`; inference query `version` is optional and absence enables routing. Registry writes accept the fields listed above; `ModelRegistration.name` is required/nonempty, `version` defaults to v1, and `worker_name`, `protocol`, `endpoint` are required. POST API-key creation requires a JSON object (use `{}` for defaults). Public model lists are arrays; model detail is one object. All successful business routes shown use HTTP 200, including queued acceptance and soft deletion.
 
-Two final complete real smoke runs passed in 20.36/14.12 seconds; intentional
-interruption after privileged mutation passed cleanup/restoration acceptance in
-14.43 seconds. Model rows, temporary accounts/keys, test sentinels and resource
-identities were checked before/after. An oversized socket frame actually closed
-at the transport with 1009 and no JSON error. Missing authentication actually
-closed with 4401 after 5.005 seconds. These are single local correctness/smoke
-observations, not transport benchmarks, accuracy results or capacity guarantees.
+### gRPC schema
 
+The tracked [inference.proto](../inference.proto) defines package `modelmesh`, service `InferenceWorker`, unary `Predict(InferenceRequest) -> InferenceResponse` and bidirectional `PredictStream(InferenceChunk) -> InferenceResult`. Request payload/model_name are fields 1/2; response result_json/float latency_ms are 1/2. Chunk bytes/int32 sequence/bool is_final are 1/2/3; result partial_text/bool is_final/float confidence are 1/2/3. OCR leaves PredictStream unimplemented. Gateway maps INVALID_ARGUMENT→400, RESOURCE_EXHAUSTED→413, DEADLINE_EXCEEDED→504, UNAVAILABLE/CANCELLED→503 and other RPC errors→502. Worker handler latency includes waiting for its model slot; it is not queued end-to-end latency.
 
-Registry destinations must be explicitly approved through `MODEL_MESH_WORKER_ENDPOINTS`; add the custom worker in the registration example before using it. Defaults match the internal HTTP inference paths and gRPC port 50051 of both built-in services. Credentials, fragments, queries and incompatible protocol/endpoint combinations are rejected. Registration records metadata; it does not deploy weights or consumers. Database failures return sanitized 503 responses. See [Registry and canary](registry-and-canary.md) for legacy aliases, exact pins, disabled-only models, idempotent replay and the manual guard.
+## Schematic HTTP request/response checklist
+
+All examples below use the same base and Bearer conventions above; never paste real credentials into published transcripts. `JWT` is an owner login token, `API_KEY` an ordinary key and `ADMIN_KEY` an operator-managed key. JSON bodies are placeholders consistent with the schemas, not captured outputs. Curl examples can expose expanded headers to local process inspection; for a shared host use a protected curl configuration/stdin mechanism rather than command-line secrets.
+
+| Request                                                 | Normal success body (HTTP 200)                                                | Main validation / failure distinction                                                                                                      |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /v1/auth/register` JSON email/password            | `{"message":"User registered"}`                                               | 422 schema; 400 existing email; auth throttle 429; dependency 503                                                                          |
+| `POST /v1/auth/login` JSON email/password               | `{"access_token":"<jwt>","token_type":"bearer"}`                              | 422 email/body; 401 credentials; 429 throttle; 503 dependency                                                                              |
+| `POST /v1/auth/api-keys` JWT, JSON `{}`                 | `{"key":"<raw-key>","rate_limit_per_min":60}`                                 | 401 JWT/owner; 422 rate/body; 409 active cap; 503 SQL                                                                                      |
+| `GET /v1/auth/api-keys` JWT                             | `[{"id":"<uuid>","created_at":null,"rate_limit_per_min":60,"revoked":false}]` | 401 JWT; 503 SQL; no hashes/raw secrets returned                                                                                           |
+| `DELETE /v1/auth/api-keys/<uuid>` JWT                   | `{"status":"revoked"}`                                                        | 404 foreign/admin/absent/malformed; 401 JWT; 503 SQL                                                                                       |
+| `GET /v1/models` public                                 | array of public model objects                                                 | 503 SQL; no inference quota                                                                                                                |
+| `GET /v1/models/asr?version=v1` public                  | public ASR object shown above                                                 | 404 absent exact label; disabled row still readable; 503 SQL                                                                               |
+| `POST /v1/models` admin, registration object above      | `{"id":"<uuid>","status":"registered"}`                                       | 401/403 key/admin; 409 duplicate identity; 422 configuration; 503 SQL                                                                      |
+| `PATCH /v1/models/<uuid>` admin, `{"description":null}` | `{"status":"updated"}`                                                        | 404 absent; 422 UUID/merged route/null policy; 401/403/503                                                                                 |
+| `DELETE /v1/models/<uuid>` admin                        | `{"status":"disabled"}`                                                       | 404 absent; 422 UUID; 401/403/503                                                                                                          |
+| `POST /v1/infer/asr?version=v1` API key, multipart file | `{"job_id":"<uuid>","status":"queued","model":"asr","version":"v1"}`          | 401 key; 413 envelope/file; 422 body/header; 429 quota; 409 replay conflict; 404 model; 503 disabled/capacity/availability/unknown outcome |
+| `GET /v1/jobs/<uuid>` same-user API key                 | `{"job_id":"<uuid>","status":"success","result":{"text":""}}`                 | 404 owner/missing/expired; 401 key; 503 queue; queued/processing/failed also normal 200                                                    |
+| `GET /health` public                                    | `{"status":"ok"}`                                                             | process liveness only                                                                                                                      |
+| `GET /ready` public                                     | `{"status":"ready"}`                                                          | 503 SQL/Redis headroom or failed expiry task                                                                                               |
+
+For a concrete key-management example, use `curl --fail --silent "$BASE/v1/auth/api-keys" -H "Authorization: Bearer $JWT"` to list IDs, then `curl --fail --silent -X DELETE "$BASE/v1/auth/api-keys/$KEY_ID" -H "Authorization: Bearer $JWT"` to revoke your ordinary key. For a model update use `curl --fail --silent -X PATCH "$BASE/v1/models/$MODEL_ID" -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' -d '{"description":null}'`. Review the current row and coordinate changes first; model administration persists beyond the request. No listed endpoint retrieves a key's original raw secret.
