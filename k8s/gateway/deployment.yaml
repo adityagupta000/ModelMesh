@@ -15,6 +15,8 @@ spec:
         - name: gateway
           image: modelmesh-gateway:latest
           imagePullPolicy: Never
+          command: ["sh", "-c"]
+          args: ["exec uvicorn main:app --host 0.0.0.0 --port 8000 --no-proxy-headers --ws-max-size ${MAX_UPLOAD_BYTES:-10485760}"]
           ports:
             - containerPort: 8000
           env:
@@ -32,6 +34,14 @@ spec:
               value: "3600"
             - name: QUEUE_MEMORY_BUDGET_BYTES
               value: ""
+            - name: MAX_ACTIVE_KEYS_PER_USER
+              value: "5"
+            - name: USER_INFER_RPM
+              value: "1000"
+            - name: REGISTER_RPM
+              value: "10"
+            - name: LOGIN_RPM
+              value: "30"
           livenessProbe:
             httpGet: { path: /health, port: 8000 }
             initialDelaySeconds: 5
