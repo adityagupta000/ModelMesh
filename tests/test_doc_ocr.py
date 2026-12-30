@@ -84,7 +84,10 @@ async def test_doc_ocr_http_accepts_octet_stream(monkeypatch):
     class StubUpload:
         content_type = "application/octet-stream"
 
-        async def read(self):
+        async def close(self): pass
+
+        async def read(self, size):
+            assert size == module.MAX_UPLOAD_BYTES + 1
             return b"not-actually-decoded-by-this-test"
 
     result = await module.infer(StubUpload())
@@ -108,9 +111,39 @@ async def test_doc_ocr_http_invalid_image_returns_400(monkeypatch):
     class StubUpload:
         content_type = "image/jpeg"
 
-        async def read(self):
+        async def close(self): pass
+
+        async def read(self, size):
+            assert size == module.MAX_UPLOAD_BYTES + 1
             return b"not-an-image"
 
     with pytest.raises(module.HTTPException) as exc:
         await module.infer(StubUpload())
     assert exc.value.status_code == 400
+
+@pytest.mark.parametrize('pixels,accepted',[(90000,True),(89999,False)])
+def test_header_pixel_boundary_before_decode(doc_ocr_module,monkeypatch,pixels,accepted):
+    module,stub=doc_ocr_module
+    monkeypatch.setattr(module,'MAX_IMAGE_PIXELS',pixels)
+    decode=MagicMock(wraps=module.cv2.imdecode)
+    monkeypatch.setattr(module.cv2,'imdecode',decode)
+    if accepted:
+        module.extract_text(_make_image_bytes());decode.assert_called_once()
+    else:
+        with pytest.raises(ValueError,match='pixel limit'):module.extract_text(_make_image_bytes())
+        decode.assert_not_called();module.reader.readtext.assert_not_called()
+
+
+def test_empty_image_permanent_without_cv2(doc_ocr_module,monkeypatch):
+    module,stub=doc_ocr_module
+    decode=MagicMock();monkeypatch.setattr(module.cv2,'imdecode',decode)
+    with pytest.raises(ValueError,match='Invalid image data'):module.extract_text(b'')
+    decode.assert_not_called();module.reader.readtext.assert_not_called()
+
+
+def test_decoded_shape_rechecked(doc_ocr_module,monkeypatch):
+    module,stub=doc_ocr_module
+    monkeypatch.setattr(module,'MAX_IMAGE_PIXELS',90000)
+    monkeypatch.setattr(module.cv2,'imdecode',lambda *args:types.SimpleNamespace(shape=(301,300,3)))
+    with pytest.raises(ValueError,match='pixel limit'):module.extract_text(_make_image_bytes())
+    module.reader.readtext.assert_not_called()
