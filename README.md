@@ -1,137 +1,103 @@
 # ModelMesh
 
-A multi-model inference gateway. Clients authenticate, name a model, and either submit an **asynchronous job** (REST) or send a request over a **WebSocket**. The gateway looks the model up in a Postgres **registry** on every request, so adding, disabling, re-pointing or canarying a model is a data change.
+ModelMesh separates accepting inference requests from running CPU models. A FastAPI gateway authenticates clients, resolves a PostgreSQL model registry and either admits a bounded asynchronous Redis job or calls a worker directly for a WebSocket request. The supplied adapters run EasyOCR (`doc-ocr`) and Whisper `tiny` (`asr`).
 
-It ships with two example workers, **`doc-ocr`** (EasyOCR) and **`asr`** (Whisper `tiny`), runs on Docker Compose or Kubernetes (minikube), and includes a Redis-Streams job queue with retries and crash recovery, per-key rate limiting, best-effort ClickHouse metrics, and an optional canary rollback guard.
+This is a local development implementation. Read [Security](docs/security.md) before exposing services and [Status and limitations](docs/status-and-limitations.md) before relying on its guarantees. Registering a version changes routing metadata; it does not install a model or deploy weights.
 
-> **Status: a development implementation, not production-ready.** The core path is tested (102 tests pass, reproduced) and the project is candid about its gaps. But there is no TLS, workers and Redis are unauthenticated, registration is open, a full Redis returns bare HTTP 500s while `/ready` stays green, and uploads linger in Redis for an hour. Read [Status and limitations](docs/status-and-limitations.md) and [Security](docs/security.md) before exposing it.
+## Capabilities
 
-## What it does
+- **Queued REST:** `POST /v1/infer/{model_name}` returns HTTP 200 with a job ID. Poll `GET /v1/jobs/{job_id}` using a key belonging to the same user. Atomic admission reserves job and payload capacity; overload and dependency failures have controlled error contracts.
+- **Client retries:** optional user-scoped `Idempotency-Key` bindings replay matching accepted requests and reject conflicting requests. Replay still passes authentication and quota checks.
+- **Workers:** a stream and consumer group per worker type, delayed retries, heartbeat-based ownership, bounded inference starts, crash recovery and protected terminal results. Terminal cleanup removes payloads and releases reservations.
+- **Direct WebSocket:** first-frame API-key authentication, one complete binary file and one final response. The registry selects HTTP or gRPC transport. Legacy query-key authentication remains configurable. This path does not use the queue or its recovery mechanisms.
+- **Routing:** explicit REST version pins bypass canary selection. Unpinned REST uses the lowest and highest active numeric versions as stable and canary; middle versions receive no unpinned traffic. WebSocket and model-detail reads default to `v1`.
+- **Accounts:** bcrypt passwords, JWT-managed API keys stored as hashes, owner isolation, key listing/revocation, account and per-key quotas, authentication throttles and administrative registry writes.
+- **Operations:** reusable Compose images, an optional local Kubernetes deployment with persistent Redis storage, isolated dependency tests and real-model smoke tooling. ClickHouse telemetry is optional and best effort; the canary guard requires operator action to apply changes.
 
-- **REST jobs.** `POST /v1/infer/{model}` stores the upload, queues a job, and returns a `job_id`; `GET /v1/jobs/{id}` returns the result. Jobs are private to the user who created them.
-- **WebSocket inference.** `/v1/ws/infer/{model}` sends one whole file and gets the result back on the same socket, calling the worker over HTTP or gRPC as the registry says.
-- **Registry-driven routing.** Name, version, worker, protocol, endpoint, status and canary percentage live in Postgres.
-- **Canary routing** on the REST path by version number, with a CLI guard that can reset a canary to 0%.
-- **Reliable workers.** Retries with 2, 4, 8 second backoff, a dead-letter stream, and recovery of jobs left by a crashed worker. Permanent input errors (bad image, bad audio) fail immediately with the real error.
-- **Auth.** Users with bcrypt passwords, JWTs for creating API keys, hashed API keys, per-key fixed-window rate limits, admin keys for registry changes.
-- **Best-effort metrics.** One ClickHouse row per finished job (Kubernetes, once the table is created).
+Implementation entrypoints: [gateway](gateway/main.py), [queue lifecycle](queue_store.py), [shared consumer](workers/shared/consumer.py), [authentication](gateway/auth.py), [registry](gateway/registry.py) and [protocol](inference.proto).
 
-## What it does not do
-
-- **No TLS, Ingress, autoscaling, Prometheus, Grafana, or `/metrics`.** None are built.
-- **No true streaming.** The "streaming" WebSocket sends the whole file as one message.
-- **No canary, retries, queueing or metrics on the WebSocket path.**
-- **No durable Redis on Kubernetes**, no job replay tool, no multi-tenancy, no result cache.
-- **No end-to-end test and no CI pipeline.**
-- The retired Kafka alternative is removed; workers share one Redis consumer and metric writer.
-
-## How it fits together
+## Architecture
 
 ```mermaid
 flowchart LR
-    C["Client"] -->|"REST job"| G["Gateway<br/>FastAPI :8000"]
-    C -->|"WebSocket"| G
-    G --> PG[("Postgres<br/>users, keys, registry")]
-    G --> RD[("Redis<br/>job stream, payloads,<br/>results, rate limits")]
-    RD --> W1["doc-ocr worker<br/>HTTP, gRPC, consumer"]
-    RD --> W2["asr worker<br/>HTTP, gRPC, consumer"]
-    G -.->|"WebSocket path:<br/>direct call"| W1
-    G -.-> W2
-    W1 -.->|"best effort"| CH[("ClickHouse<br/>Kubernetes only")]
-    W2 -.-> CH
+    C[Client] -->|REST or WebSocket| G[FastAPI gateway]
+    G -->|accounts and registry| P[(PostgreSQL)]
+    G -->|atomic job admission and polling| R[(Redis)]
+    O[OCR consumer] -->|read group and publish terminal state| R
+    A[ASR consumer] -->|read group and publish terminal state| R
+    G -->|direct HTTP or gRPC| D[Worker direct servers]
+    O -.->|best effort| M[(Optional ClickHouse)]
+    A -.->|best effort| M
 ```
 
-Details: [Architecture](docs/architecture.md).
+The workers expose separate HTTP, gRPC and consumer processes, potentially with separate model copies. PostgreSQL owns identities and model configuration; Redis owns jobs, payloads, reservations, retries, replay bindings and quota windows. See [Architecture](docs/architecture.md), [Data stores](docs/data-stores.md) and [Queue and workers](docs/queue-and-workers.md).
 
-## Quick start
+## Start locally
 
-Requires Docker with Compose (about 10 GB of disk; the **first build is slow**, about 51 minutes on the author's machine).
+Clone the repository and enter its root. Follow [Getting started](docs/getting-started.md#run-with-docker-compose) to generate a private `.env` with the required signing secret and database password before running:
 
 ```bash
-cp -n .env.example .env     # preserve an existing file; fill required values using the private-file generator in the guide
+docker compose config --quiet
 docker compose build gateway doc-ocr-worker asr-worker
 docker compose up -d --no-build --wait
-curl -s http://localhost:8000/ready          # {"status":"ready"}
+curl --fail --silent http://127.0.0.1:8000/ready
 ```
 
-The gateway and worker debug ports bind only to `127.0.0.1`. Startup refuses missing database credentials or a missing, placeholder or shorter-than-32-byte JWT secret. Generate values without printing them as shown in [Getting started](docs/getting-started.md#run-with-docker-compose). Existing PostgreSQL volumes require their current role password; changing `.env` does not rotate it.
+A fresh builder downloads dependencies and default weights. Existing installations reuse compatible images, caches and volumes; rebuild only changed services. Existing PostgreSQL volumes require their current password. Follow the existing-volume migration and Redis transition instructions before changing their configuration. Local gateway and worker debug ports bind to loopback; direct worker ports have no authentication.
 
-Later starts reuse the existing images with `docker compose up -d --no-build --wait`. Rebuild only affected services when their source or build inputs change. BuildKit caches pip/apt downloads and default model weights; gateway and workers generate protobuf bindings at build time and run as non-root users.
+Create fixtures and obtain a private API key using [the first-request instructions](docs/getting-started.md#your-first-requests). With `API_KEY` in your shell environment and a document fixture available:
 
-Then register, log in, create an API key and submit a job; the step-by-step commands, sample files, admin setup and the Kubernetes path are in [Getting started](docs/getting-started.md).
-
-## API at a glance
-
-| Endpoint                                            | Auth                | Purpose                               |
-| --------------------------------------------------- | ------------------- | ------------------------------------- |
-| `POST /v1/auth/register`, `/login`, `/api-keys`     | none, none, JWT     | Accounts and API keys                 |
-| `GET /v1/models`, `/v1/models/{name}`               | none                | Public model listing (routing hidden) |
-| `POST /v1/models`, `PATCH`/`DELETE /v1/models/{id}` | admin key           | Manage the registry                   |
-| `POST /v1/infer/{model}`                            | API key             | Submit a job                          |
-| `GET /v1/jobs/{id}`                                 | API key (same user) | Poll a job                            |
-| `WS /v1/ws/infer/{model}`                           | API key in query    | Direct inference                      |
-| `GET /health`, `/ready`                             | none                | Liveness, readiness                   |
-
-Full contract with captured responses: [API](docs/api.md).
-
-## Know this before you rely on it
-
-Measured on a real Postgres 16 and Redis 7 during this documentation review:
-
-- **A full Redis breaks uploads with HTTP 500.** With the Kubernetes setting (200 MB, no eviction), the 16th consecutive 10 MiB upload failed. `/ready` kept answering 200.
-- **WebSocket errors leak the internal worker URL** that `/v1/models` is built to hide.
-- **Finished jobs leave their upload in Redis for an hour.**
-- **A job for a model with no running worker is never processed and never fails.** It shows `queued` until it expires.
-- **The canary guard can roll back a healthy canary** right after it is enabled; wait one full window before running it with `--apply`.
-- The suite needs a real Postgres and Redis and **leaves rows behind**; use a scratch database.
-
-## Repository layout
-
-```
-gateway/          FastAPI gateway: main.py, auth, registry, job_queue, rate_limit,
-                  grpc_client, canary_guard.py (CLI)
-workers/
-  doc_ocr/        EasyOCR worker: HTTP, gRPC, consumer adapter
-  asr/            Whisper worker: HTTP, gRPC (with PredictStream), consumer adapter
-  shared/         Common Redis consumer and metric writer
-db/init.sql       Postgres schema and seed models
-migrations/       Idempotent schema changes (003, 004)
-clickhouse/       Metrics table DDL (reconstructed; apply by hand)
-k8s/              Namespace, Postgres, Redis, ClickHouse, gateway, workers
-docker-compose.yml, docker-compose.test.yml
-scripts/smoke_test.sh
-test_ws_client.py, test_ws_client.html, ws_latency_compare.py
-load-test.yml     Artillery scenario
-tests/            102 pytest tests (real Postgres and Redis required)
-docs/             Documentation (below)
+```bash
+BASE=http://127.0.0.1:8000
+JOB=$(curl --fail --silent "$BASE/v1/infer/doc-ocr?version=v1" \
+  -H "Authorization: Bearer $API_KEY" \
+  -H 'Idempotency-Key: first-document' \
+  -F 'file=@fixtures/sample_document.jpg' | jq -er .job_id)
+curl --fail --silent "$BASE/v1/jobs/$JOB" \
+  -H "Authorization: Bearer $API_KEY" | jq
 ```
 
-Not in the reviewed export but referenced by the project: `inference.proto`, two Kubernetes Secret manifests, `.env.example`, `fixtures/`, `load-test-vars.csv`.
+Schematic acceptance response: `{"job_id":"<uuid>","status":"queued","model":"doc-ocr","version":"v1"}`. Poll until `success` or `failed`; acceptance is not completion. The same job endpoint returns status and the terminal result or error. Use a new idempotency key for a different request. An ambiguous submission failure does not prove rejection; retry the same request with the same key. Full schemas, error contracts and transport examples are in [API](docs/api.md).
 
-## Documentation
+Stop while retaining data with `docker compose stop`. Optional minikube installation, Secret prerequisites, image loading and storage procedures are in [Getting started](docs/getting-started.md) and [Operations](docs/operations.md).
 
-| Document                                                 | Read it for                                                                   |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| [Getting started](docs/getting-started.md)               | Prerequisites, Compose and minikube, first requests, admin setup, smoke test  |
-| [Architecture](docs/architecture.md)                     | Components, both request paths, process model, decisions                      |
-| [API](docs/api.md)                                       | Every endpoint and WebSocket message, errors, limits, captured examples       |
-| [Queue and workers](docs/queue-and-workers.md)           | Job lifecycle, retries, dead letters, crash recovery, the two workers, gRPC   |
-| [Registry and canary](docs/registry-and-canary.md)       | Version selection, canary, adding models, the rollback guard                  |
-| [Data stores](docs/data-stores.md)                       | Postgres schema, Redis keys and lifetimes, ClickHouse                         |
-| [Operations](docs/operations.md)                         | Configuration reference, sizing, monitoring, troubleshooting                  |
-| [Security](docs/security.md)                             | Controls, gaps, what an operator must add                                     |
-| [Testing](docs/testing.md)                               | What the 102 tests cover and miss, how to run them, scripts, recorded numbers |
-| [Status and limitations](docs/status-and-limitations.md) | Verdict, verified facts, known issues, history, open work                     |
+## Verify
 
-## Tests
+Use Python with the pinned [test dependencies](tests/requirements.txt), Bash and Docker. Ordinary pytest uses real isolated PostgreSQL and Redis, with model execution substituted:
 
 ```bash
 (
   set -e
   bash scripts/test_stack.sh prepare
   source scripts/test_stack.sh env
+  python -m pip check
+  python -m pytest --collect-only -q
   python -m pytest -q
 )
 ```
 
-Setup of the scratch database and Redis is in [Testing](docs/testing.md#running-the-tests).
+The helper starts dependency services without application image builds. [Testing](docs/testing.md#running-the-tests) covers the persistent virtual environment, target guards, repeat runs and separate real OCR/ASR smoke tests. [The CI workflow](.github/workflows/tests.yml) defines push and PR checks; a workflow definition alone does not establish a passing run.
+
+[Local verification results](docs/local-verification-results.md) is the measured-results ledger. It links the sanitized [environment](docs/evidence/environment.json), [request observations](docs/evidence/requests.jsonl) and [derived summary](docs/evidence/summary.json). Historical synthetic queue trials and current real-model observations have different workloads and measurement boundaries. Tiny CPU fixtures, polling estimates and small samples do not establish production capacity, model accuracy or robust tail latency.
+
+## Guarantees and limits
+
+Admission is bounded, processing can repeat after failures, and terminal-state fencing does not guarantee exactly-once model execution. Redis AOF with periodic fsync and persistent storage can still lose recent acknowledged writes; this deployment is not highly available. Native inference can outlive cancellation. Readiness checks dependencies and Redis headroom, not successful inference on every worker. Telemetry can be lost independently of job completion.
+
+There is no incremental transcription, automatic rollout promotion, TLS termination, autoscaling or Prometheus endpoint in the supplied application. Open registration, unauthenticated direct worker interfaces and trusted-network assumptions require deployment controls beyond the local examples. See [Security](docs/security.md) and [Status and limitations](docs/status-and-limitations.md).
+
+## Documentation
+
+| Guide                                                            | Purpose                                                                     |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| [Getting started](docs/getting-started.md)                       | Private configuration, Compose, first requests, smoke and optional minikube |
+| [Architecture](docs/architecture.md)                             | Process boundaries, imports and queued/direct flows                         |
+| [API](docs/api.md)                                               | REST routes, WebSocket messages and gRPC contracts                          |
+| [Data stores](docs/data-stores.md)                               | SQL schema, Redis structures and optional ClickHouse                        |
+| [Queue and workers](docs/queue-and-workers.md)                   | Admission, state transitions, retries and crash recovery                    |
+| [Registry and canary](docs/registry-and-canary.md)               | Version selection and manual guard decisions                                |
+| [Security](docs/security.md)                                     | Enforced controls, trust boundaries and remaining exposure                  |
+| [Operations](docs/operations.md)                                 | Configuration, diagnostics, persistence, backup and rollback                |
+| [Testing](docs/testing.md)                                       | Test families, real versus substituted dependencies and reproduction        |
+| [Local verification results](docs/local-verification-results.md) | Authoritative measured-results ledger and derivations                       |
+| [Status and limitations](docs/status-and-limitations.md)         | Audit reconciliation and unverified behavior                                |
