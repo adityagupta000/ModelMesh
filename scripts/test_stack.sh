@@ -125,13 +125,25 @@ PY
   previous=$("${compose[@]}" exec -T postgres sh -c 'if test -f "$1"; then cat "$1"; fi' sh "$state")
   exists=$("${compose[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U user -d postgres -Atc \
     "SELECT 1 FROM pg_database WHERE datname='modelmesh_test'")
+  apply_migration() {
+    local migration="$1"
+    if [[ "$migration" == migrations/003_add_supports_streaming.sql ]]; then
+      local present
+      present=$("${psql[@]}" -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='models' AND column_name='supports_streaming'")
+      if [[ "$present" == 1 ]]; then
+        echo 'Skipping historical 003: supports_streaming already exists; preserving seed customization'
+        return
+      fi
+    fi
+    "${psql[@]}" < "$migration"
+  }
   if [[ "$exists" != 1 ]]; then
     [[ -z "$previous" ]] || { echo 'Test schema state exists without its database' >&2; exit 1; }
     "${compose[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U user -d postgres \
       -c 'CREATE DATABASE modelmesh_test'
     "${psql[@]}" < db/init.sql
     for migration in migrations/*.sql; do
-      "${psql[@]}" < "$migration"
+      apply_migration "$migration"
     done
   elif [[ "$current" != "$previous" ]]; then
     # Forward-only additions are deliberate; edited/removed/reordered SQL is refused.
@@ -145,7 +157,7 @@ PY
     }
     while read -r digest migration; do
       [[ "$migration" == migrations/*.sql ]] || exit 1
-      "${psql[@]}" < "$migration"
+      apply_migration "$migration"
     done < <(printf '%s\n' "$current" | tail -n +"$((count + 1))")
   fi
   # Verify required columns, named constraints, and both original seed rows.
