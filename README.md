@@ -16,6 +16,40 @@ This is a local development implementation. Read [Security](docs/security.md) be
 
 Implementation entrypoints: [gateway](gateway/main.py), [queue lifecycle](queue_store.py), [shared consumer](workers/shared/consumer.py), [authentication](gateway/auth.py), [registry](gateway/registry.py) and [protocol](inference.proto).
 
+## Purpose and reading path
+
+Use the queued path for a document or audio file when the client can submit now
+and poll later. Use the socket path when a client needs one direct result on its
+connection. A bounded queue can absorb a short burst and refuse excess work
+explicitly; it does not make CPU inference faster. Neither path supplies a managed
+model marketplace, automatic artifact rollout or a production availability SLA.
+
+For a first run, follow [Getting started](docs/getting-started.md), then inspect
+the [API contracts](docs/api.md). To understand a job from admission to cleanup,
+read [Architecture](docs/architecture.md), [Queue and workers](docs/queue-and-workers.md)
+and [Data stores](docs/data-stores.md). Read [Registry and canary](docs/registry-and-canary.md)
+before changing routing, and [Operations](docs/operations.md) before changing
+storage or restarting active work. [Testing](docs/testing.md) explains the guarded
+suite and separate real-model experiments; the [results ledger](docs/local-verification-results.md)
+distinguishes measured observations, calculations and historical limitations.
+
+The main responsibilities are intentionally separate: FastAPI/asyncio handles
+gateway I/O; PostgreSQL enforces identity and registry constraints; Redis Streams
+and Lua maintain delivery and lifecycle state; EasyOCR/PyTorch and Whisper/FFmpeg
+perform model work; protobuf/gRPC provides a direct worker contract; Compose and
+the optional local Kubernetes manifests package these processes. Optional
+ClickHouse stores best-effort terminal telemetry. None of those tools alone
+establishes the end-to-end guarantees described in the lifecycle documentation.
+
+In the retained small CPU campaign, pooled OCR successful-job throughput changed
+from 1.451 to 1.699 jobs/s with one versus three consumers; silence ASR changed
+from 1.329 to 2.046 jobs/s. The [results ledger](docs/local-verification-results.md#phase-11-current-evidence)
+links the 72 measured jobs, warmups, exact environment and formulas. These
+observations validate local plumbing/scaling under the stated fixtures, not model
+accuracy, robust tail latency or production capacity. The current regression
+catalog contains [494 collected cases](docs/testing.md#collected-regression-catalog);
+the historical Phase 11 result of 472 is retained separately.
+
 ## Architecture
 
 ```mermaid
