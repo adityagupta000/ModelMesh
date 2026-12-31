@@ -108,19 +108,19 @@ The contained summary additionally records enqueue and first-observed-terminal d
 
 ### Test-count progression
 
-| Checkpoint | Cases passed | Evidence and interpretation |
-|---|---:|---|
-| Original baseline | 102 | Six retained historical stdout runs record 102 passes and eight warnings; these are not current-suite results. |
-| P01 isolated tests | 141 | Reported checkpoint; raw local stdout was not recovered in the documentation verification record. Treat as reported history. |
-| P04 lifecycle | 220 | Historical collected/passed gate; zero failures/skips, two warnings. |
-| P05 recovery | 236 | Historical collected/passed gate; zero failures/skips, two warnings. |
-| P06 replay | 266 | Historical collected/passed gate; zero failures/skips, two warnings. |
-| P07 accounts | 292 | Historical collected/passed gate; zero failures/skips, two warnings. |
-| P08 direct transports | 371 | Historical collected/passed gate; zero failures/skips/warnings. |
-| P09 registry | 434 | Historical collected/passed gate; zero failures/skips/warnings. |
-| P10 persistence | 434 | Unchanged historical suite count; separate persistence experiments are not extra pytest cases. |
-| P11 measurements | 472 | Historical collected/passed gate; 38 benchmark cases are a subset, not 38 additional cases. |
-| Final correction | 494 | 472 + 22 fault-lifecycle safety cases; current collected suite. See [test catalog](testing.md#collected-regression-catalog). |
+| Checkpoint            | Cases passed | Evidence and interpretation                                                                                                  |
+| --------------------- | -----------: | ---------------------------------------------------------------------------------------------------------------------------- |
+| Original baseline     |          102 | Six retained historical stdout runs record 102 passes and eight warnings; these are not current-suite results.               |
+| P01 isolated tests    |          141 | Reported checkpoint; raw local stdout was not recovered in the documentation verification record. Treat as reported history. |
+| P04 lifecycle         |          220 | Historical collected/passed gate; zero failures/skips, two warnings.                                                         |
+| P05 recovery          |          236 | Historical collected/passed gate; zero failures/skips, two warnings.                                                         |
+| P06 replay            |          266 | Historical collected/passed gate; zero failures/skips, two warnings.                                                         |
+| P07 accounts          |          292 | Historical collected/passed gate; zero failures/skips, two warnings.                                                         |
+| P08 direct transports |          371 | Historical collected/passed gate; zero failures/skips/warnings.                                                              |
+| P09 registry          |          434 | Historical collected/passed gate; zero failures/skips/warnings.                                                              |
+| P10 persistence       |          434 | Unchanged historical suite count; separate persistence experiments are not extra pytest cases.                               |
+| P11 measurements      |          472 | Historical collected/passed gate; 38 benchmark cases are a subset, not 38 additional cases.                                  |
+| Final correction      |          494 | 472 + 22 fault-lifecycle safety cases; current collected suite. See [test catalog](testing.md#collected-regression-catalog). |
 
 These counts describe executions, including parameter cases, rather than line or
 behavior coverage. No intermediate count is inferred for an unlisted phase.
