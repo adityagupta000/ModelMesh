@@ -52,6 +52,75 @@ Exact approved default endpoints: `http://doc-ocr-worker:8001/infer`, `http://as
 | Metrics                   | shared.metrics connect 2 s/send+receive 5 s, cooldown 60 s                                          | mocked failure/cooldown tests; rows can be lost |
 | Guard defaults            | window 10 min; minimum 30/cohort; error delta 0.10; starvation fraction 0.2                         | canary guard pure/HTTP tests                    |
 
+## Image layers, caches and retained resources
+
+Read the actual [gateway](../gateway/Dockerfile), [OCR](../workers/doc_ocr/Dockerfile)
+and [ASR](../workers/asr/Dockerfile) build definitions in order. They begin with
+Python 3.11 slim, install OS/runtime dependencies, install pinned service
+requirements, provision default worker weights, generate protobuf bindings, and
+finally copy application code/shared helpers. Gateway has no model layer. ASR
+needs FFmpeg; OCR needs its image libraries. CPU PyTorch dependencies precede the
+weight download, and weights precede proto/source copies. A source-only change
+therefore need not invalidate dependency or model layers.
+
+A BuildKit cache mount is builder storage, not automatically part of the final
+image. The worker build explicitly copies downloaded weights from that mount into
+the non-root runtime home. Pip caches keep package downloads; apt caches keep
+package indexes/archives with locked sharing; architecture-specific cache IDs
+avoid mixing those caches. Layer reuse can skip a complete instruction; if an
+instruction reruns, its download cache can still save network work. Neither
+proves a fully cold build or a causal speedup percentage. ASR's setuptools
+constraint and no-build-isolation installation are build compatibility choices,
+not a reason to update dependencies during routine startup.
+
+| Resource | What persists / depends on it | Routine policy |
+|---|---|---|
+| Image | Read-only application/dependency/weight layers; multiple tags can name one image ID. | Reuse matching images; rebuild affected inputs normally. Adding tag sizes double-counts shared content. |
+| Container | A process configuration plus writable layer; depends on an image, network and mounts. | Start compatible stopped containers; investigate changed configuration before recreation. Container replacement does not rotate stored database credentials. |
+| Named volume / PVC | PostgreSQL data or Redis persistence independently of an individual container/pod. | Preserve across shutdown/replacement. Deleting it is a data operation; keep tested backups elsewhere. |
+| Network / Service | Compose connectivity or Kubernetes discovery; does not store model weights/jobs. | Keep project isolation and avoid publishing data services. A network's name alone is not an ownership check. |
+| Build cache | Reusable intermediate layers/downloads, sometimes shared across builds. | Retain compatible caches. Cache reclaimability is not additive to image sizes and is not authorization to prune. |
+
+`docker system df -v`, sanitized `docker ps -a`, image IDs, volume references and
+project labels distinguish logical size from shared/reclaimable storage. Inspect
+dependencies before proposing removal; a stopped container can still reference
+an image or volume. Model files in an image are not necessarily a separate Docker
+volume. Avoid deleting caches to manufacture a cold-build result. For repeated
+startup compare actual container/image IDs and retained data, not just service
+names. Use [Getting started](getting-started.md) for stop/start commands and
+[Testing](testing.md) for the dependency-only project.
+
+For a source change confined to one worker, a scoped rebuild/start is
+`docker compose build doc-ocr-worker` followed by
+`docker compose up -d --no-build doc-ocr-worker`; replace the service for ASR or
+gateway changes. Shared worker code affects both workers; root lifecycle/upload
+helpers and the proto can affect all three images, according to their COPY lines.
+An environment-only change needs the affected container configuration updated,
+not a dependency build. After a machine reboot, start Docker, select the existing
+project and private configuration, run `docker compose up -d --no-build --wait`,
+then verify `/ready` and a real request. Do not regenerate existing database
+credentials or delete volumes. An already-configured stopped container can be
+started with `docker compose start <service>`; it keeps its prior configuration.
+
+### Kubernetes manifest map
+
+| Tracked path | Resource role |
+|---|---|
+| [namespace.yaml](../k8s/namespace.yaml) | Namespace boundary; does not itself enforce network security. |
+| [gateway deployment](../k8s/gateway/deployment.yaml), [service](../k8s/gateway/service.yaml) | One gateway replica, configuration/Secret references and probes; Service exposes its HTTP port through the supplied NodePort configuration. |
+| [OCR deployment](../k8s/workers/doc-ocr-deployment.yaml), [service](../k8s/workers/doc-ocr-service.yaml) | OCR pod's three supervised roles, resource/probe policy and HTTP/gRPC discovery. |
+| [ASR deployment](../k8s/workers/asr-deployment.yaml), [service](../k8s/workers/asr-service.yaml) | ASR equivalent with tiny-model configuration. Each worker starts at one replica. |
+| [Redis deployment](../k8s/redis/deployment.yaml), [service](../k8s/redis/service.yaml), [PVC](../k8s/redis/pvc.yaml) | One Recreate writer, internal discovery and retained redisdata claim; AOF/everysec/noeviction. |
+| [PostgreSQL StatefulSet](../k8s/postgres/statefulset.yaml), [service](../k8s/postgres/service.yaml), [init ConfigMap](../k8s/postgres/init-configmap.yaml) | One stable database pod with volume claim, private password reference and empty-data-directory initialization. ConfigMap changes do not migrate an initialized database. |
+| [ClickHouse deployment](../k8s/clickhouse/deployment.yaml), [service](../k8s/clickhouse/service.yaml), [ConfigMap](../k8s/clickhouse/configmap.yaml) | Optional single development metrics store and init DDL; no persistent metrics volume or production authentication policy. |
+
+The private `db-secret` and `jwt-secret` inputs are created by the commands in
+[Getting started](getting-started.md#run-on-kubernetes-minikube), rather than
+committing credentials. The table above is static manifest verification; the
+historical local rollout/persistence observations are separately qualified in
+the [ledger](local-verification-results.md). This documentation task does not
+restart the retained cluster or freshly query ClickHouse.
+
 ## Resource sizing
 
 ### Sizing method
@@ -106,6 +175,40 @@ credentials or raw service exceptions.
 ### Metrics (Kubernetes with ClickHouse only)
 
 Use the queries in [Data stores](data-stores.md#useful-queries). There is no Prometheus, no Grafana and no `/metrics` endpoint, and the health endpoints do not report queue depth or memory.
+
+`request_metrics` is a ClickHouse **event table**, not a registry of exported
+counters, gauges or histograms. [log_metric](../workers/shared/metrics.py) inserts
+`request_id`, `model_id`, `model_name`, `model_version`, `worker_name`, `status`
+and integer `latency_ms`; table `timestamp` defaults to `now()`. The consumer emits
+only after winning terminal publication and completing cleanup. The latency is
+the final attempt's observed model-call duration in milliseconds, not queue wait,
+sum of retries or client-observed end-to-end latency. Direct worker calls and
+gateway-driven expiration do not automatically produce these consumer rows.
+
+| Observation / query | Kind, dimensions and units | Meaning and limitation |
+|---|---|---|
+| `count()` over request_metrics | Derived event count, grouped by model_name/model_version/status; rows | Counts retained telemetry, not every authoritative completion. A time-window count can decrease as its window moves; it is not a monotonic exported counter. |
+| `avg(latency_ms)` / `quantile(0.95)(latency_ms)` | Derived latency statistics per selected cohort; milliseconds | ClickHouse quantile is not the client's sorted linear percentile calculation. Specify the cohort/status/time window; missing rows can bias it. |
+| `ZCARD inference:deadlines` | Current-state gauge-like read; jobs | Active/resolving reservations across workers, including interrupted cleanup. Not all jobs ever accepted. |
+| `GET inference:payload_bytes` | Current-state gauge-like read; bytes | Reserved raw payload size. Excludes allocator overhead, results and persistence buffers. |
+| `XPENDING <stream> <group>` | Current-state delivery read per worker/group; entries | Pending delivery ownership, not successful-completion count or another payload copy. |
+| `INFO memory` used_memory | Current Redis allocator observation; bytes, server-wide | Includes other databases and overhead. It is not the payload counter. |
+
+A counter conventionally accumulates events; a gauge reports a value that can
+rise or fall; a histogram records a distribution in buckets. ModelMesh supplies
+the event rows and current-state reads above, **no application histogram buckets**
+or automatic metric scraper. SQL can derive a distribution from retained rows;
+the benchmark tooling derives distributions from recorded client observations.
+Do not rename either into a nonexistent Prometheus metric.
+
+Unset `CLICKHOUSE_HOST` disables writes. Client creation is lazy, with 2-second
+connect and 5-second I/O timeouts; an exception resets the client and suppresses
+inserts for 60 seconds without buffering/replaying them. Completion remains
+authoritative in Redis even when the row is missing. Use
+[metrics tests](../tests/test_metrics.py) for the failure/cooldown contract and
+[the guard guide](registry-and-canary.md) before interpreting allocation. Fresh
+live `SHOW CREATE TABLE` verification remains unperformed; tracked reconstructed
+DDL and static ConfigMap equality do not certify a deployed table.
 
 ### Health
 
