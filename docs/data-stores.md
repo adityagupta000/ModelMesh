@@ -6,7 +6,7 @@ What lives in Postgres, Redis and ClickHouse, with exact keys, lifetimes and the
 | ------------------- | ----------------------------------------------------------------- | -------------------------------------------------- |
 | **Postgres 16**     | Users, API keys, the model registry                               | Yes                                                |
 | **Redis 7**         | Job stream, payloads, job status and results, rate-limit counters | Yes                                                |
-| **ClickHouse 24.8** | One row per finished job (metrics)                                | No. Kubernetes only, and only if you apply the DDL |
+| **ClickHouse 24.8** | Best-effort final-attempt rows (metrics)                                | No. Kubernetes only, and only if you apply the DDL |
 
 ## Postgres
 
@@ -112,7 +112,7 @@ WHERE key_hash = encode(digest('<the raw API key>', 'sha256'), 'hex');
 
 - `status = 'deleted'` is allowed by the constraint, but no public API path sets it. `DELETE /v1/models/{id}` sets `disabled`.
 - Owner JWT endpoints list key metadata and revoke ordinary keys; operator SQL manages admin status.
-- `requests` is dead schema.
+- `requests` has no runtime writer; test/safety fixtures still inspect it and retained rows can constrain deletion.
 
 ## Redis
 
@@ -246,6 +246,61 @@ Source: root [queue_store.py](../queue_store.py) `_ADMIT`, `_BEGIN`, `_FINISH`, 
 `request_identity` uses compact ASCII JSON `[str(owner), client_key]` hashed for the binding suffix. Fingerprint is SHA-256 of compact JSON `[model_name, requested_version_or_null, sha256(payload)]`. No raw idempotency header is used as a Redis key. Heartbeat ownership uses the group PEL and job attempt token rather than a separate expiring heartbeat record. Lua isolation does not provide rollback for arbitrary runtime errors; admission explicitly compensates checked writes and reports uncertainty when compensation is not confirmed.
 
 ### PostgreSQL constraint and index details
+
+The following is the complete fresh-install column contract from
+[db/init.sql](../db/init.sql), mirrored in the Kubernetes init ConfigMap. A default
+is used when a column is omitted; it does not prohibit explicit SQL NULL unless
+the column is non-null. API schemas can impose stronger rules than this DDL.
+
+| Table | Column | SQL type | Nullable | Default / relationship |
+|---|---|---|---|---|
+| users | id | UUID | no | gen_random_uuid(); primary key |
+| users | email | TEXT | no | none; unique |
+| users | password_hash | TEXT | no | none; bcrypt hash, no plaintext password |
+| users | created_at | TIMESTAMPTZ | yes | now() |
+| api_keys | id | UUID | no | gen_random_uuid(); primary key |
+| api_keys | user_id | UUID | no | users(id), ON DELETE CASCADE |
+| api_keys | key_hash | TEXT | no | none; unique SHA-256 hex |
+| api_keys | rate_limit_per_min | INT | no | 60; CHECK 1–1000 |
+| api_keys | is_admin | BOOLEAN | no | FALSE |
+| api_keys | created_at | TIMESTAMPTZ | yes | now() |
+| api_keys | revoked | BOOLEAN | no | FALSE |
+| models | id | UUID | no | gen_random_uuid(); primary key |
+| models | name | TEXT | no | none; unique together with version |
+| models | version | TEXT | no | 'v1'; unique together with name |
+| models | worker_name | TEXT | no | none; queue stream selector |
+| models | protocol | TEXT | no | none; CHECK http/grpc |
+| models | endpoint | TEXT | no | none; direct transport destination |
+| models | status | TEXT | no | 'active'; CHECK active/disabled/deleted |
+| models | supports_streaming | BOOLEAN | no | FALSE |
+| models | canary_percent | INT | no | 0; CHECK 0–100 |
+| models | description | TEXT | yes | none |
+| models | created_at | TIMESTAMPTZ | yes | now() |
+| requests | id | UUID | no | gen_random_uuid(); primary key |
+| requests | api_key_id | UUID | yes | api_keys(id), default NO ACTION |
+| requests | model_id | UUID | yes | models(id), default NO ACTION |
+| requests | model_type | TEXT | no | none |
+| requests | status | TEXT | no | none; comment is not a CHECK constraint |
+| requests | latency_ms | INT | yes | none; no nonnegative CHECK |
+| requests | created_at | TIMESTAMPTZ | yes | now() |
+
+Primary-key and unique constraints create their supporting indexes. The explicit
+partial index `api_keys_active_user_idx(user_id) WHERE revoked = FALSE` supports
+the active-key count under the owner-row lock; it does not itself enforce the
+configurable five-key policy. Exact `(name, version)` uniqueness prevents duplicate
+labels, while application transactions additionally prevent numeric aliases and
+validate merged route updates. Foreign keys preserve references; nullable request
+foreign keys do not mean referenced rows may always be deleted. Although requests
+has no runtime writer, old rows can still block deletion through NO ACTION.
+
+Migration 003 adds streaming support and updates ASR capability; 004 adds canary
+and route constraints; 005 checks legacy key data before enforcing owner/rate/flag
+invariants and adding the partial index. Initialization is not an upgrade engine:
+`CREATE TABLE IF NOT EXISTS` leaves an existing table unchanged. Review and apply
+the [documented migrations](#when-the-schema-is-applied) to retained installations;
+never discard data to obtain the fresh schema. Isolated tests exercise fresh,
+upgrade, replay and invalid-row behavior in
+[test_account_limits.py](../tests/test_account_limits.py).
 
 [init.sql](../db/init.sql) is authoritative for fields/types/defaults. All table IDs are UUID primary keys with `gen_random_uuid()`; created_at columns are nullable TIMESTAMPTZ default now(). `users.email` and `password_hash` are non-null; email has a unique index. `api_keys.user_id`, key_hash, rate, flags are non-null; user deletion cascades keys; key_hash is unique, rate CHECK 1–1000, partial `api_keys_active_user_idx` indexes user_id where revoked=false. Models require name/version/worker/protocol/endpoint/status/streaming/canary; description is nullable; (name,version) unique. Protocol/status/canary CHECKs match the schema table above. Requests has nullable API-key/model foreign keys with default NO ACTION (no cascade), required model_type/status and nullable latency_ms. Neither request status nor latency has a CHECK. No active implementation writes the requests table.
 
