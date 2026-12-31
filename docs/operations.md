@@ -39,18 +39,18 @@ Source settings below are defaults/policies, not measured results. All applicati
 
 Exact approved default endpoints: `http://doc-ocr-worker:8001/infer`, `http://asr-worker:8002/infer`, `doc-ocr-worker:50051`, `asr-worker:50051`. SQL/Redis connection values are private; validate connectivity through `/ready` and isolated helper status rather than echoing them. Query effective Redis policy with `CONFIG GET`/`INFO` as below. Inspect nonsecret worker/gateway settings against the matrix after deployment. See [Testing](testing.md) for test-target, smoke and benchmark-only variables.
 
-| Fixed policy              | Source / value                                                                                      | Validation                                      |
-| ------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Terminal/replay retention | queue_store `_FINISH`: 7,200,000 ms from publication                                                | retention/expiry and interrupted-cleanup tests  |
-| Retry / poison            | `_BEGIN` maximum 4 starts; `_SCHEDULE` 2/4/8 seconds                                                | real Redis crash/retry tests                    |
-| DLQ history               | `_FINISH` MAXLEN ~1000, no time TTL                                                                 | lifecycle/DLQ tests                             |
-| Count/metadata budget     | METADATA_ALLOWANCE=4096 bytes/job; unlimited Redis budget 128 MiB; configured maxmemory ceiling 80% | admission/pressure tests; provisional reserve   |
-| Quota                     | `_WINDOWS` 60000 ms from first use; repair missing TTL                                              | account TTL/race tests                          |
-| JWT                       | auth HS256, 1440 minutes                                                                            | auth signing/expiration tests                   |
-| Gateway direct timeouts   | HTTPX per-operation timeout/unary RPC deadline 30 s, gRPC stream deadline 60 s; socket auth 5 s/upload 30 s/result 65 s                          | direct tests; client ready/final 10/70 s        |
-| Expiry loop               | main bounded call 5 s then sleep 1 s, bounded sweep selection                                       | lifecycle/deadline tests                        |
-| Metrics                   | shared.metrics connect 2 s/send+receive 5 s, cooldown 60 s                                          | mocked failure/cooldown tests; rows can be lost |
-| Guard defaults            | window 10 min; minimum 30/cohort; error delta 0.10; starvation fraction 0.2                         | canary guard pure/HTTP tests                    |
+| Fixed policy              | Source / value                                                                                                          | Validation                                      |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Terminal/replay retention | queue_store `_FINISH`: 7,200,000 ms from publication                                                                    | retention/expiry and interrupted-cleanup tests  |
+| Retry / poison            | `_BEGIN` maximum 4 starts; `_SCHEDULE` 2/4/8 seconds                                                                    | real Redis crash/retry tests                    |
+| DLQ history               | `_FINISH` MAXLEN ~1000, no time TTL                                                                                     | lifecycle/DLQ tests                             |
+| Count/metadata budget     | METADATA_ALLOWANCE=4096 bytes/job; unlimited Redis budget 128 MiB; configured maxmemory ceiling 80%                     | admission/pressure tests; provisional reserve   |
+| Quota                     | `_WINDOWS` 60000 ms from first use; repair missing TTL                                                                  | account TTL/race tests                          |
+| JWT                       | auth HS256, 1440 minutes                                                                                                | auth signing/expiration tests                   |
+| Gateway direct timeouts   | HTTPX per-operation timeout/unary RPC deadline 30 s, gRPC stream deadline 60 s; socket auth 5 s/upload 30 s/result 65 s | direct tests; client ready/final 10/70 s        |
+| Expiry loop               | main bounded call 5 s then sleep 1 s, bounded sweep selection                                                           | lifecycle/deadline tests                        |
+| Metrics                   | shared.metrics connect 2 s/send+receive 5 s, cooldown 60 s                                                              | mocked failure/cooldown tests; rows can be lost |
+| Guard defaults            | window 10 min; minimum 30/cohort; error delta 0.10; starvation fraction 0.2                                             | canary guard pure/HTTP tests                    |
 
 ## Image layers, caches and retained resources
 
@@ -73,13 +73,13 @@ proves a fully cold build or a causal speedup percentage. ASR's setuptools
 constraint and no-build-isolation installation are build compatibility choices,
 not a reason to update dependencies during routine startup.
 
-| Resource | What persists / depends on it | Routine policy |
-|---|---|---|
-| Image | Read-only application/dependency/weight layers; multiple tags can name one image ID. | Reuse matching images; rebuild affected inputs normally. Adding tag sizes double-counts shared content. |
-| Container | A process configuration plus writable layer; depends on an image, network and mounts. | Start compatible stopped containers; investigate changed configuration before recreation. Container replacement does not rotate stored database credentials. |
-| Named volume / PVC | PostgreSQL data or Redis persistence independently of an individual container/pod. | Preserve across shutdown/replacement. Deleting it is a data operation; keep tested backups elsewhere. |
-| Network / Service | Compose connectivity or Kubernetes discovery; does not store model weights/jobs. | Keep project isolation and avoid publishing data services. A network's name alone is not an ownership check. |
-| Build cache | Reusable intermediate layers/downloads, sometimes shared across builds. | Retain compatible caches. Cache reclaimability is not additive to image sizes and is not authorization to prune. |
+| Resource           | What persists / depends on it                                                         | Routine policy                                                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Image              | Read-only application/dependency/weight layers; multiple tags can name one image ID.  | Reuse matching images; rebuild affected inputs normally. Adding tag sizes double-counts shared content.                                                      |
+| Container          | A process configuration plus writable layer; depends on an image, network and mounts. | Start compatible stopped containers; investigate changed configuration before recreation. Container replacement does not rotate stored database credentials. |
+| Named volume / PVC | PostgreSQL data or Redis persistence independently of an individual container/pod.    | Preserve across shutdown/replacement. Deleting it is a data operation; keep tested backups elsewhere.                                                        |
+| Network / Service  | Compose connectivity or Kubernetes discovery; does not store model weights/jobs.      | Keep project isolation and avoid publishing data services. A network's name alone is not an ownership check.                                                 |
+| Build cache        | Reusable intermediate layers/downloads, sometimes shared across builds.               | Retain compatible caches. Cache reclaimability is not additive to image sizes and is not authorization to prune.                                             |
 
 `docker system df -v`, sanitized `docker ps -a`, image IDs, volume references and
 project labels distinguish logical size from shared/reclaimable storage. Inspect
@@ -104,15 +104,15 @@ started with `docker compose start <service>`; it keeps its prior configuration.
 
 ### Kubernetes manifest map
 
-| Tracked path | Resource role |
-|---|---|
-| [namespace.yaml](../k8s/namespace.yaml) | Namespace boundary; does not itself enforce network security. |
-| [gateway deployment](../k8s/gateway/deployment.yaml), [service](../k8s/gateway/service.yaml) | One gateway replica, configuration/Secret references and probes; Service exposes its HTTP port through the supplied NodePort configuration. |
-| [OCR deployment](../k8s/workers/doc-ocr-deployment.yaml), [service](../k8s/workers/doc-ocr-service.yaml) | OCR pod's three supervised roles, resource/probe policy and HTTP/gRPC discovery. |
-| [ASR deployment](../k8s/workers/asr-deployment.yaml), [service](../k8s/workers/asr-service.yaml) | ASR equivalent with tiny-model configuration. Each worker starts at one replica. |
-| [Redis deployment](../k8s/redis/deployment.yaml), [service](../k8s/redis/service.yaml), [PVC](../k8s/redis/pvc.yaml) | One Recreate writer, internal discovery and retained redisdata claim; AOF/everysec/noeviction. |
+| Tracked path                                                                                                                                               | Resource role                                                                                                                                                            |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [namespace.yaml](../k8s/namespace.yaml)                                                                                                                    | Namespace boundary; does not itself enforce network security.                                                                                                            |
+| [gateway deployment](../k8s/gateway/deployment.yaml), [service](../k8s/gateway/service.yaml)                                                               | One gateway replica, configuration/Secret references and probes; Service exposes its HTTP port through the supplied NodePort configuration.                              |
+| [OCR deployment](../k8s/workers/doc-ocr-deployment.yaml), [service](../k8s/workers/doc-ocr-service.yaml)                                                   | OCR pod's three supervised roles, resource/probe policy and HTTP/gRPC discovery.                                                                                         |
+| [ASR deployment](../k8s/workers/asr-deployment.yaml), [service](../k8s/workers/asr-service.yaml)                                                           | ASR equivalent with tiny-model configuration. Each worker starts at one replica.                                                                                         |
+| [Redis deployment](../k8s/redis/deployment.yaml), [service](../k8s/redis/service.yaml), [PVC](../k8s/redis/pvc.yaml)                                       | One Recreate writer, internal discovery and retained redisdata claim; AOF/everysec/noeviction.                                                                           |
 | [PostgreSQL StatefulSet](../k8s/postgres/statefulset.yaml), [service](../k8s/postgres/service.yaml), [init ConfigMap](../k8s/postgres/init-configmap.yaml) | One stable database pod with volume claim, private password reference and empty-data-directory initialization. ConfigMap changes do not migrate an initialized database. |
-| [ClickHouse deployment](../k8s/clickhouse/deployment.yaml), [service](../k8s/clickhouse/service.yaml), [ConfigMap](../k8s/clickhouse/configmap.yaml) | Optional single development metrics store and init DDL; no persistent metrics volume or production authentication policy. |
+| [ClickHouse deployment](../k8s/clickhouse/deployment.yaml), [service](../k8s/clickhouse/service.yaml), [ConfigMap](../k8s/clickhouse/configmap.yaml)       | Optional single development metrics store and init DDL; no persistent metrics volume or production authentication policy.                                                |
 
 The private `db-secret` and `jwt-secret` inputs are created by the commands in
 [Getting started](getting-started.md#run-on-kubernetes-minikube), rather than
@@ -185,14 +185,14 @@ the final attempt's observed model-call duration in milliseconds, not queue wait
 sum of retries or client-observed end-to-end latency. Direct worker calls and
 gateway-driven expiration do not automatically produce these consumer rows.
 
-| Observation / query | Kind, dimensions and units | Meaning and limitation |
-|---|---|---|
-| `count()` over request_metrics | Derived event count, grouped by model_name/model_version/status; rows | Counts retained telemetry, not every authoritative completion. A time-window count can decrease as its window moves; it is not a monotonic exported counter. |
-| `avg(latency_ms)` / `quantile(0.95)(latency_ms)` | Derived latency statistics per selected cohort; milliseconds | ClickHouse quantile is not the client's sorted linear percentile calculation. Specify the cohort/status/time window; missing rows can bias it. |
-| `ZCARD inference:deadlines` | Current-state gauge-like read; jobs | Active/resolving reservations across workers, including interrupted cleanup. Not all jobs ever accepted. |
-| `GET inference:payload_bytes` | Current-state gauge-like read; bytes | Reserved raw payload size. Excludes allocator overhead, results and persistence buffers. |
-| `XPENDING <stream> <group>` | Current-state delivery read per worker/group; entries | Pending delivery ownership, not successful-completion count or another payload copy. |
-| `INFO memory` used_memory | Current Redis allocator observation; bytes, server-wide | Includes other databases and overhead. It is not the payload counter. |
+| Observation / query                              | Kind, dimensions and units                                            | Meaning and limitation                                                                                                                                       |
+| ------------------------------------------------ | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `count()` over request_metrics                   | Derived event count, grouped by model_name/model_version/status; rows | Counts retained telemetry, not every authoritative completion. A time-window count can decrease as its window moves; it is not a monotonic exported counter. |
+| `avg(latency_ms)` / `quantile(0.95)(latency_ms)` | Derived latency statistics per selected cohort; milliseconds          | ClickHouse quantile is not the client's sorted linear percentile calculation. Specify the cohort/status/time window; missing rows can bias it.               |
+| `ZCARD inference:deadlines`                      | Current-state gauge-like read; jobs                                   | Active/resolving reservations across workers, including interrupted cleanup. Not all jobs ever accepted.                                                     |
+| `GET inference:payload_bytes`                    | Current-state gauge-like read; bytes                                  | Reserved raw payload size. Excludes allocator overhead, results and persistence buffers.                                                                     |
+| `XPENDING <stream> <group>`                      | Current-state delivery read per worker/group; entries                 | Pending delivery ownership, not successful-completion count or another payload copy.                                                                         |
+| `INFO memory` used_memory                        | Current Redis allocator observation; bytes, server-wide               | Includes other databases and overhead. It is not the payload counter.                                                                                        |
 
 A counter conventionally accumulates events; a gauge reports a value that can
 rise or fall; a histogram records a distribution in buckets. ModelMesh supplies
@@ -330,7 +330,7 @@ flowchart TD
 | WebSocket reports `Inference service unavailable`                    | Unexpected transport errors are sanitized. Inspect safe local diagnostics without disclosing endpoints or credentials.                                                                                                                              |
 | Worker container restarts repeatedly                                 | One of its three processes exited; check logs. On Kubernetes an out-of-memory kill is likely if the limit is below about 2.5 GiB for OCR                                                                                                            |
 | Gateway cannot import `inference_pb2`                                | The protobuf stubs were not generated. All three images build bindings from `inference.proto`; startup does not compile them                                                                                                                        |
-| Tests leave rows behind                                              | Unexpected after guarded teardown; inspect preserved failure evidence and fixture identities; never reset data ([Testing](testing.md#test-hygiene))                                                                                                                                                                               |
+| Tests leave rows behind                                              | Unexpected after guarded teardown; inspect preserved failure evidence and fixture identities; never reset data ([Testing](testing.md#test-hygiene))                                                                                                 |
 | Data disappeared after `docker compose down -v`                      | `-v` deletes the Postgres and Redis volumes. Recreate users, keys and models                                                                                                                                                                        |
 | Redis restart lost jobs on Kubernetes                                | Check the PVC identity, effective AOF policy, write/rewrite status and recovery evidence; recent acknowledged writes can still be lost                                                                                                              |
 
