@@ -268,6 +268,58 @@ The [CI workflow](../.github/workflows/tests.yml) uses fresh PostgreSQL/Redis se
 
 ## Collected regression catalog
 
+### How to use the module map
+
+The current suite collects **494 cases in 19 modules**. The retained Phase 11
+count of 472 is historical: the final correction added 22 fault-lifecycle safety
+cases. A collected parameter case is one execution, not a coverage percentage.
+Use the module guide below to choose a regression area, then use the family table
+for exact inputs, fixtures and assertions. For example, the registration race
+creates ten concurrent requests for one email and asserts one 200, nine 400s and
+one SQL user. The two-key replay family submits twenty matching requests through
+two keys of one owner and checks one job/reservation rather than twenty.
+
+These categories overlap. A **unit test** isolates a function with controlled
+inputs; an **integration test** exercises a real boundary such as SQL, Redis/Lua
+or gRPC. **Concurrency tests** race operations to check an invariant, while
+**regression tests** protect a behavior that could break again. **Fault injection**
+deliberately raises an error or interrupts an operation; **crash recovery** here
+also exits a real disposable child process and resumes its stored work. A
+**smoke test** uses real workers for a small end-to-end request. The pytest
+**benchmark-tool tests** verify recorder arithmetic and failure accounting;
+they do not measure model speed. **Real-model experiments** use actual loaded
+weights and recorded fixtures outside ordinary pytest, with the methodology and
+limitations in the results ledger.
+
+| Module | Setup and action | Purpose and regression boundary | Implementation reference |
+|---|---|---|---|
+| test_account_limits.py | Guarded SQL/Redis clients create disposable owners/keys; concurrent registrations/key issue, quota windows and injected dependency errors exercise policy. | Prevent duplicate identities, key-cap races, cross-owner accounting and unsafe outages. Thread/cancellation cases substitute controlled native work; they do not load a model. | gateway/auth.py; gateway/main.py; gateway/rate_limit.py; migrations/005_api_key_invariants.sql |
+| test_asr.py | Stub Whisper and subprocess results; supply silence bytes, boundary durations, decode failures and temporary-file errors. | Distinguish permanent input failures from model failures; bound decode and remove temporary files. No speech-accuracy claim. | workers/asr/inference.py; workers/asr/main.py |
+| test_auth.py | Real SQL/API fixtures plus isolated configuration subprocesses exercise register/login, signing, revocation and password/rate boundaries. | Reject unsafe startup configuration and credentials while preserving legacy password compatibility. No external penetration testing. | gateway/auth.py; gateway/schemas.py; gateway/main.py |
+| test_benchmark.py | Pure rows, controlled clocks/transports, generated fixtures and fake CLI responses exercise record/summarize and failure exits. | Prevent wrong denominators, cutoff survivors, percentile mistakes, secret-bearing output and false-success validators. No performance is measured by these tests. | scripts/benchmark_inference.py; scripts/make_fixtures.py; ws_latency_compare.py; scripts/smoke_test.sh |
+| test_canary_guard.py | Construct stable/canary observations and controlled registry/clock responses; exercise decide and apply eligibility. | Verify warm-up, full-canary hold, error/starvation boundaries, freshness and explicit apply guards. No live production rollout. | gateway/canary_guard.py; gateway/versioning.py |
+| test_consumer_reliability.py | Real scratch Redis with deterministic inference and injected failures; run consumers through retry, ownership and cleanup paths. | Verify shared consumer scheduling, fencing and bounded starts without a heavy model dependency. | workers/shared/consumer.py; queue_store.py |
+| test_crash_recovery.py | Owned fault Redis and disposable child processes exit at lifecycle boundaries; a replacement resumes delivery. | Check PEL recovery, reserved starts, durable retry and singular final effects. Native execution may repeat; process exit is not power/disk failure. | workers/shared/consumer.py; queue_store.py |
+| test_doc_ocr.py | Stub EasyOCR; generate images and control decoder/header failures and pixel boundaries. | Verify output aggregation and bounded input validation before model invocation; no OCR accuracy benchmark. | workers/doc_ocr/inference.py |
+| test_gateway.py | ASGI client with guarded services and controlled registry/worker/dependency behavior exercises routes and lifespan. | Check acceptance/polling, auth, routing, health/readiness and cleanup contracts; substituted inference is not an end-to-end real-worker smoke. | gateway/main.py; gateway/registry.py; gateway/job_queue.py |
+| test_grpc_transport.py | Real local gRPC servers/channels with deterministic inference receive unary/chunked inputs, deadlines and cancellations. | Verify protobuf transport, limits, error mapping and stream termination; model compute remains substituted. | gateway/grpc_client.py; workers/*/grpc_server.py; inference.proto |
+| test_idempotency.py | Guarded real SQL/Redis plus concurrent submissions, lost replies, conflicts and owner/key changes. | Check user-scoped identity, exact-byte fingerprint, single admission, preserved routing and retention; not exactly-once model execution. | gateway/job_queue.py; gateway/main.py; queue_store.py |
+| test_metrics.py | Controlled ClickHouse clients exercise insertion, configured timeouts, failure cooldown, disabled mode and independent module state. | Verify writer configuration and bounded failure handling. Completion ordering is covered by consumer/lifecycle tests; this module does not establish live deployed DDL or durable rows. | workers/shared/metrics.py |
+| test_queue.py | Real isolated Redis checks atomic enqueue metadata, payload linkage and owner-filtered reads; pure inputs check fingerprint identity. | Prevent payload/stream/accounting mismatch, ambiguous fingerprint fields and cross-owner reads; no model or consumer is run by these four cases. | gateway/job_queue.py; queue_store.py |
+| test_queue_lifecycle.py | Real Redis/Lua including owned low-memory faults; race admission, publish, expiration and resumable cleanup. | Protect exact count/byte limits, first terminal result, coherent owner reads and single capacity release under interrupted operations. | queue_store.py; gateway/main.py |
+| test_registry.py | Disposable SQL model rows and API keys; concurrent create/update, exact pins, numeric aliases and destination validation. | Protect uniqueness, merged route validity, admin authorization and deterministic routing; metadata writes do not deploy weights. | gateway/registry.py; gateway/schemas.py; gateway/versioning.py; gateway/main.py |
+| test_test_safety.py | Controlled connectors/Docker/Redis mocks plus isolated interpreter runs exercise target rejection, exceptional cleanup and stopped/running/created fault resources. | Refuse unsafe targets before mutation and preserve prior resource state, including optimized Python. Mocked lifecycle coverage is complemented by real fault tests. | tests/conftest.py; scripts/test_stack.sh |
+| test_upload_limits.py | Controlled ASGI receive/send chunks, multipart requests and worker slots; disconnect/cancel at boundaries. | Count actual bytes before parser, close spools/uploads and retain model slots until native completion. Limits do not prove hostile decoder safety. | upload_limits.py; workers/*/main.py |
+| test_websocket.py | Controlled socket frames and worker routes, with selected real key lookup; send auth, ready, binary input, failure and disconnect sequences. | Enforce quota-before-routing, one complete file/final result, sanitized errors and bounded waits. Revocation applies at the next lookup. | gateway/main.py; gateway/grpc_client.py |
+| test_ws_client.py | Fake socket messages and temporary files exercise the standalone client. | Refuse upload before valid ready, keep keys out of URLs and return success only for a structured final result. No network/model benchmark. | test_ws_client.py |
+
+Common fixture setup and teardown are part of the test contract, not optional
+boilerplate: test-target guards run before connectors, seed rows are snapshotted,
+only recognizable disposable rows are removed, and unexpected data causes a safe
+failure. Redis resets apply only to the guarded test/fault databases. Each family
+below links its source so a reader can inspect helper assertions and deliberate
+faults rather than interpreting an assertion excerpt as the complete test.
+
 Catalog source: `python -m pytest --collect-only -q`, executed in the guarded dependency environment. For each family, the cases column lists every collected suffix (a dash means unparameterized); all rows execute with `python -m pytest -q <file>::<family>`. The assertion column summarizes actual assertion expressions, with additional context/assertions available at the linked source. Fixture names are direct function arguments; `db`/`client`/`redis_client` transitively use guarded real PostgreSQL/Redis, `fault_redis` uses the owned fault service. `monkeypatch`/mocks and model adapters inject deterministic behavior; real gRPC tests use in-process RPC with substituted inference. Pure-function tests need no live model. This catalog is a map of assertions, not proof of every storage/interface combination.
 
 | File                                                                  | Collected cases |

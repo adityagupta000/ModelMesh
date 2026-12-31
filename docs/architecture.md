@@ -141,6 +141,83 @@ Compose runs gateway, both workers, PostgreSQL and Redis with named data volumes
 
 Gateway lifespan creates a reusable HTTP client, connects SQL, validates policy and starts the bounded expiry loop. Shutdown cancels expiry and closes HTTP, SQL and Redis resources. SQL registry/identity outages map to controlled errors. Redis outages can prevent admission and quota accounting; retained results become available again after recovery. Worker absence does not make readiness fail: the job deadline resolves missing-worker work once a gateway or worker can maintain state. `/health` proves only the serving process; `/ready` checks SQL, Redis headroom and expiry-task state, not inference accuracy or every worker.
 
+## Why these boundaries exist
+
+The problem is to expose two expensive CPU model operations through one account,
+routing and job interface without making a caller hold an HTTP connection for
+queued work. The queue absorbs a bounded burst; it cannot manufacture worker
+capacity. Direct sockets keep the request on its connection and bypass queued
+recovery. The two paths deliberately have different failure contracts.
+
+| Decision | Reason and alternative | Cost / verification |
+|---|---|---|
+| PostgreSQL identities and registry | Foreign keys, uniqueness and transactions fit account ownership and concurrent configuration changes. Keeping these in Redis would require rebuilding those constraints. | SQL remains a dependency; [account tests](../tests/test_account_limits.py) and [registry tests](../tests/test_registry.py) exercise races and locked updates. |
+| Redis Streams plus Lua lifecycle | Streams retain delivery ownership; Lua checks admission, attempt identity and terminal transitions without an inter-command race. A plain list lacks the PEL recovery record. | Redis is a single writer; arbitrary Lua errors do not roll back prior commands. Explicit compensation and unknown-outcome handling are required. [Lifecycle tests](../tests/test_queue_lifecycle.py) exercise both. |
+| Payload outside the stream | One binary string can be deleted independently; retry keeps the original delivery entry rather than copying file bytes. | Expired payloads and accounting must be reconciled through the deadline/terminal path. |
+| Delayed sorted-set retries | A durable due time lets another job run while one waits. Sleeping inside the sole consumer would block healthy work. | Recovery must reconcile the retry member, PEL owner and attempt token; [crash tests](../tests/test_crash_recovery.py) cover interrupted transitions. |
+| Separate HTTP, gRPC and consumer processes | Each adapter can serve its protocol while queued inference runs. The entrypoint supervises all three roles. | Each process may hold a model copy. Cancellation cannot stop a native invocation; adding interfaces or replicas consumes memory. |
+| Optional best-effort ClickHouse | Telemetry failure should not reverse an already-published terminal result. | Rows can be dropped; metrics are not an authoritative job ledger or safe autonomous rollout signal. |
+| Manual canary guard | Routing observations need operator confirmation of cohort comparability before mutation. | No automatic promotion or atomic compare-and-swap between final read and PATCH; [registry guide](registry-and-canary.md) explains the remaining race. |
+
+## Deployment topology
+
+```mermaid
+flowchart LR
+    C[Local client] -->|loopback 8000| G[Compose gateway]
+    G --> P[(PostgreSQL pgdata)]
+    G --> R[(Redis redisdata)]
+    R --> O[OCR consumer]
+    R --> A[ASR consumer]
+    G -->|direct socket adapter| H[Worker HTTP or gRPC]
+    O --- H
+    A --- H
+```
+
+The worker boxes are roles inside the two worker containers, not extra Compose
+services. Each worker has its own HTTP/gRPC siblings and consumer. All five
+services share the project's default network; PostgreSQL and Redis have no host
+publication. Worker debugging ports are loopback-only and unauthenticated.
+Compose has no ClickHouse service. See [Getting started](getting-started.md) for
+the exact host/internal port distinction.
+
+```mermaid
+flowchart LR
+    L[Local port forward] --> GS[Gateway Service]
+    GS --> GD[Gateway Deployment]
+    GD --> PS[PostgreSQL Service]
+    PS --> PG[PostgreSQL StatefulSet]
+    PG --> PV[(PostgreSQL PVC)]
+    GD --> RS[Redis Service]
+    RS --> RD[Single Redis Deployment]
+    RD --> RV[(Redis RWO PVC)]
+    RD --> WD[Worker Deployments]
+    GD --> WS[Worker Services]
+    WS --> WD
+    WD -.-> CH[Optional ClickHouse Service and Deployment]
+```
+
+These resources live in namespace `modelmesh`. Services provide stable discovery;
+Deployments replace application pods; the PostgreSQL StatefulSet and data claims
+preserve storage identities. Redis uses Recreate so two writers do not share its
+claim. Secret references supply private credentials, and init ConfigMaps supply
+SQL, not database contents. ClickHouse has no durable claim. Local images must be
+loaded because application manifests use `imagePullPolicy: Never`. The manifests
+provide neither Ingress nor TLS nor HA; a pod becoming ready is not a successful
+model-inference proof. [Operations](operations.md) documents probes, limits,
+persistence transitions and restart checks.
+
+## Terms used in the lifecycle
+
+An **accepted job** is a successful admission with an ID, reservation and delivery
+record. A **stream entry** is that delivery record; the **PEL** (pending entries
+list) records its consumer-group ownership after delivery. An **attempt** is a
+reserved model start, not another job. A **fence** rejects a stale attempt's state
+write. A **terminal** job is successful or failed; cleanup can still need recovery.
+**Idempotency** deduplicates a matching submission while its binding is retained;
+it does not guarantee exactly-once model execution. **Readiness** describes the
+gateway's immediate dependencies, not every worker. **Persistence** reloads stored
+writes; **backup** requires an independently retained, tested restore copy.
+
 ## Repository map and trade-offs
 
 | Paths                                                | Role                                                                |
