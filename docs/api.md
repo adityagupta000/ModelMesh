@@ -48,12 +48,12 @@ Send `Authorization: Bearer <JWT>` and optionally `{ "rate_limit_per_min": 100 }
 
 `200` → `{ "key": "<api-key-returned-once>", "rate_limit_per_min": 100 }`. **The raw key is returned once**; only its SHA-256 is stored. A value outside 1 to 1000 returns `422` (`"Input should be less than or equal to 1000"`). JWT-protected key creation, listing and revocation distinguish these authentication failures:
 
-| Authorization header | HTTP status | Public response |
-|---|---|---|
-| Missing | 401 | `{"detail":"Missing or invalid Authorization header"}` |
-| Non-Bearer, for example `Basic <placeholder>` | 401 | `{"detail":"Missing or invalid Authorization header"}` |
-| `Bearer <invalid-jwt>` | 401 | `{"detail":"Invalid or expired token"}` |
-| `Bearer <expired-jwt>` | 401 | `{"detail":"Invalid or expired token"}` |
+| Authorization header                          | HTTP status | Public response                                        |
+| --------------------------------------------- | ----------- | ------------------------------------------------------ |
+| Missing                                       | 401         | `{"detail":"Missing or invalid Authorization header"}` |
+| Non-Bearer, for example `Basic <placeholder>` | 401         | `{"detail":"Missing or invalid Authorization header"}` |
+| `Bearer <invalid-jwt>`                        | 401         | `{"detail":"Invalid or expired token"}`                |
+| `Bearer <expired-jwt>`                        | 401         | `{"detail":"Invalid or expired token"}`                |
 
 The implementation requires the case-sensitive `Bearer ` prefix. These JWT
 errors are separate from API-key authentication errors on inference routes.
