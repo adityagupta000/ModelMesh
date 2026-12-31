@@ -199,39 +199,61 @@ async def client(db, redis_client):
 
 @pytest_asyncio.fixture(scope="session")
 async def queue_fault_target():
-    """One owned low-memory Redis for fault tests; never configure shared Redis."""
+    """Reuse owned fault Redis and restore its state on catchable teardown."""
     import redis.asyncio as async_redis
     local = TEST_MODE == "local"
     name = "modelmesh-p04-fault-redis" if local else "modelmesh-p04-fault-" + uuid.uuid4().hex[:12]
 
     def docker(*args):
-        result = subprocess.run(["docker", *args], capture_output=True, text=True)
+        result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=60)
         if result.returncode:
-            raise RuntimeError("dedicated Redis fault-service command failed; output withheld")
+            raise RuntimeError(f"dedicated Redis fault-service command failed ({args[0]}, exit {result.returncode}); output withheld")
         return result.stdout.strip()
 
-    found = subprocess.run(["docker", "inspect", name], capture_output=True, text=True)
-    created = found.returncode != 0
+    # Only a successful exact-name listing can establish absence. Inspection or
+    # daemon errors must never authorize creation/replacement of a container.
+    found = docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$").splitlines()
+    if len(found) > 1:
+        raise RuntimeError("ambiguous Redis fault container")
+    created = not found
     if created:
-        docker("run", "-d", "--pull", "never", "--name", name,
+        container_id = docker("run", "-d", "--pull", "never", "--name", name,
                "--label", "modelmesh.phase=P04", "--label", "modelmesh.purpose=queue-fault-test",
                "--memory", "64m", "--mount", "type=tmpfs,destination=/data",
                "-p", "127.0.0.1::6379", "redis:7-alpine", "redis-server",
                "--save", "", "--appendonly", "no", "--maxmemory", "8mb", "--maxmemory-policy", "noeviction")
-    item = json.loads(docker("inspect", name))[0]
-    labels = item["Config"]["Labels"]
-    if (labels.get("modelmesh.phase") != "P04" or labels.get("modelmesh.purpose") != "queue-fault-test"
-            or item["HostConfig"]["Memory"] != 64 * 1024 * 1024 or item["Mounts"] and any(m["Type"] != "tmpfs" for m in item["Mounts"])):
-        raise RuntimeError("refusing non-owned Redis fault container")
-    if not item["State"]["Running"]:
-        docker("start", item["Id"])
-        item = json.loads(docker("inspect", name))[0]
-    binding = item["NetworkSettings"]["Ports"]["6379/tcp"]
-    if len(binding) != 1 or binding[0]["HostIp"] != "127.0.0.1":
-        raise RuntimeError("fault Redis must have one loopback binding")
-    url = f"redis://127.0.0.1:{binding[0]['HostPort']}/0"
-    client = async_redis.Redis.from_url(url, decode_responses=False)
+    else:
+        container_id = found[0]
+    if re.fullmatch(r"[0-9a-f]{64}", container_id) is None:
+        raise RuntimeError("invalid Redis fault container identity")
+    client = None
+    stop_on_exit = created and local
     try:
+        item = json.loads(docker("inspect", container_id))[0]
+        labels = item["Config"]["Labels"] or {}
+        if (item["Id"] != container_id
+                or labels.get("modelmesh.phase") != "P04"
+                or labels.get("modelmesh.purpose") != "queue-fault-test"
+                or item["HostConfig"]["Memory"] != 64 * 1024 * 1024
+                or len(item["Mounts"]) != 1
+                or item["Mounts"][0]["Type"] != "tmpfs"
+                or item["Mounts"][0]["Destination"] != "/data"):
+            raise RuntimeError("refusing non-owned Redis fault container")
+        configured = item["HostConfig"]["PortBindings"]
+        if (set(configured) != {"6379/tcp"} or len(configured["6379/tcp"]) != 1
+                or configured["6379/tcp"][0]["HostIp"] != "127.0.0.1"):
+            raise RuntimeError("fault Redis must have one loopback binding")
+        if not item["State"]["Running"]:
+            # Track intent before starting: even a lost start reply must attempt
+            # restoration of this verified immutable ID, never a reused name.
+            stop_on_exit = True
+            docker("start", container_id)
+            item = json.loads(docker("inspect", container_id))[0]
+        binding = item["NetworkSettings"]["Ports"]["6379/tcp"]
+        if len(binding) != 1 or binding[0]["HostIp"] != "127.0.0.1":
+            raise RuntimeError("fault Redis must have one loopback binding")
+        url = f"redis://127.0.0.1:{binding[0]['HostPort']}/0"
+        client = async_redis.Redis.from_url(url, decode_responses=False)
         async with asyncio.timeout(15):
             while True:
                 try:
@@ -241,12 +263,18 @@ async def queue_fault_target():
                     await asyncio.sleep(0.05)
         if (await client.info("server"))["redis_version"].split(".")[0] != "7":
             raise RuntimeError("fault checks require Redis 7")
-        yield client, url, item["Id"]
+        yield client, url, container_id
     finally:
-        await client.aclose()
-        if created and not local:
-            # CI-created instance only; tmpfs means no volume to remove.
-            docker("rm", "-f", item["Id"])
+        try:
+            if client is not None:
+                await client.aclose()
+        finally:
+            # Nested finally preserves exception chaining and still attempts
+            # Docker cleanup if client closure fails. SIGKILL cannot run this.
+            if created and not local:
+                docker("rm", "-f", container_id)
+            elif stop_on_exit:
+                docker("stop", container_id)
 
 
 @pytest.fixture
