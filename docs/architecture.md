@@ -75,8 +75,9 @@ sequenceDiagram
     participant W as Worker HTTP infer
     G-->>C: accept socket
     C->>G: first JSON frame with api_key
-    G->>P: key lookup and exact version (default v1)
+    G->>P: API-key lookup
     G->>R: key/account quota once
+    G->>P: exact model lookup (default v1)
     G-->>C: ready
     C->>G: one complete binary file
     G->>W: route_request → shared AsyncClient multipart POST
@@ -86,6 +87,10 @@ sequenceDiagram
 ```
 
 The source additionally handles legacy query credentials, timeouts and deterministic closes. Authentication occurs once; post-ready revocation affects the next connection. There is no queue reservation, retry, DLQ, idempotency binding or worker queue metric for this operation.
+
+An authenticated connection consumes quota before exact model lookup. Unknown
+versions or disabled models can therefore fail after that quota has been charged;
+they do not receive a ready response or execute inference.
 
 ## Direct unary gRPC
 

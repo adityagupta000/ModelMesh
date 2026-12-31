@@ -50,8 +50,9 @@ On Windows use Git Bash and activate `~/.venvs/modelmesh-tests/Scripts/activate`
 The subshell confines test-only environment variables. Set `TEST_POSTGRES_PORT`
 and `TEST_REDIS_PORT` before both helper commands to use other free loopback
 ports. Never stop another service to free a port. `status` prints container/image
-IDs without credentials; compare them across runs. Pytest never starts Docker,
-builds application images, or downloads weights. Reinstall dependencies only when
+IDs without credentials; compare them across runs. Pytest does not build
+application images or download model weights. Fault tests can start or create
+their dedicated Redis container as described below. Reinstall dependencies only when
 the requirements change, and retain the pip cache.
 
 `pytest.ini` sets `asyncio_mode = auto` and `testpaths = tests`, so the scripts in the repository root (`test_ws_client.py`, `ws_latency_compare.py`) are not collected.
@@ -66,9 +67,75 @@ PostgreSQL/Redis service containers, Python 3.11 and the same requirements/schem
 without Compose or model images. It runs on pushes to `dev`/`mm/**` and PRs into
 `dev`; push checks and later PR checks are distinct.
 
+### Fault Redis lifecycle
+
+Ordinary tests use the PostgreSQL and Redis services prepared above. Queue fault
+and crash-recovery tests also request the session-scoped `queue_fault_target`
+fixture in [conftest.py](../tests/conftest.py). Those tests require a reachable
+Docker daemon and the existing `redis:7-alpine` image; creation uses `--pull never`.
+Tests that do not request this fixture do not acquire its fault container.
+
+Locally the fixture checks for `modelmesh-p04-fault-redis`, verifies its P04
+ownership and fault-test-purpose labels, 64 MiB container memory limit, isolated
+`/data` tmpfs and one loopback-only Redis port. It reuses the immutable container
+ID throughout the session. A stopped retained container is started and stopped
+again on teardown; an already-running container is left running. If absent, the
+fixture creates the same dedicated 8 MiB/noeviction Redis with persistence off,
+then stops and retains it for later sessions. A failed Docker listing or
+inspection is an error, never permission to create a replacement.
+
+CI uses a unique fault-container name and removes only the instance created by
+that run. A pre-existing instance is never removed; its original running state
+is preserved. Cleanup also runs when readiness, Redis-version validation or the
+test body fails. Client-close failure still permits attempted Docker cleanup;
+cleanup failures propagate with exception context rather than being ignored.
+Fault tests reset only this guarded scratch Redis, not application data.
+
+Inspect the retained local resource without changing it:
+
+```bash
+docker inspect --format '{{.Id}} {{.State.Running}} {{json .Config.Labels}} {{.HostConfig.Memory}} {{json .Mounts}} {{json .HostConfig.PortBindings}}' modelmesh-p04-fault-redis
+```
+
+Normal teardown cannot guarantee restoration after an uncatchable process kill
+or a Docker outage. After an abnormal interruption, first establish that no test
+session is still using the resource and compare the immutable ID and prior state
+with your pre-run record. Verify the labels, 67108864-byte memory limit, tmpfs
+and loopback binding above before operating on it. If it was stopped before the
+interrupted session, stop that verified ID manually; preserve a previously
+running container. Do not delete/recreate it, prune resources, or flush another
+Redis to recover. Investigate and retry failed cleanup when Docker is available.
+
+### Guarded smoke project
+
+The supported smoke invocation uses the exact Compose project `modelmesh-smoke`.
+This fixed name is part of [smoke_test.sh](../scripts/smoke_test.sh)'s project,
+volume ownership, database isolation and `BASE` checks. Setting
+`MODEL_MESH_SMOKE_PROJECT` to another name or pointing the unchanged script at a
+differently named stack is refused; do not bypass these guards.
+
+Follow [Getting started](getting-started.md#smoke-test) to prepare that separate
+stack with private generated credentials, distinct loopback ports, current
+compatible images, generated fixtures and the Python test dependencies. Once
+its gateway and workers are ready, use its private environment file and matching
+gateway binding (18000 in the documented example):
+
+```bash
+export MODEL_MESH_SMOKE_PROJECT=modelmesh-smoke
+export MODEL_MESH_SMOKE_ENV_FILE="$HOME/.config/modelmesh-smoke/.env"
+export BASE=http://127.0.0.1:18000
+bash scripts/smoke_test.sh
+```
+
+The independent clean-installation audit verified tracked-source installation
+in a separate unique project. That does not make arbitrary project names
+supported by the unchanged smoke script: its additional smoke checks used a
+private namespace-adapted audit copy, not a supported alternative invocation.
+Keep the standard smoke stack separate from pytest and normal application data.
+
 ## Current Phase 11 procedure
 
-The current local gate collected and passed **472 tests**, with **38 benchmark
+The retained Phase 11 gate collected and passed **472 tests**, with **38 benchmark
 tooling cases** also run separately; no failures, skips or warnings. Tests use
 real PostgreSQL/Redis and substitute model inference. Two complete real-worker
 smokes, interrupted cleanup, authenticated Artillery, isolated WebSocket
@@ -195,7 +262,7 @@ remain substituted; these tests make no inference-performance claim.
 
 Ordinary pytest is not a real-model round trip: model libraries are substituted while SQL/Redis, Lua races and selected transport servers are real where fixtures say so. The separate guarded smoke checks execute real EasyOCR/Whisper. `scripts/smoke_test.sh` validates health, models, disposable auth, queued inference, both socket clients, quotas, admin restoration, invalid uploads and finally cleanup; optional `--latency N` reports successful observations separately from failures. Interrupted cleanup must restore exact original model/credential state. A child crash test kills only its own disposable process and checks reserved starts/PEL/terminal state.
 
-`test_ws_client.py` and the browser client require ready and one structured final response, use first-frame credentials and do not establish incremental streaming. `ws_latency_compare.py` creates/deletes scratch model rows and compares whole-file unary arms; ASR single-chunk is separate. `scripts/verify_backlog.py` uses guarded isolated Redis and stub inference. `scripts/verify_persistence.sh` require owned P10 targets and compare exact semantics; consult their help and [operations](operations.md#verification-and-recovery). Destructive fixture operations are never ordinary pytest or normal-data recovery steps. `scripts/make_fixtures.py` refuses existing directories; benchmark outputs refuse overwrite.
+`test_ws_client.py` and the browser client require ready and one structured final response, use first-frame credentials and do not establish incremental streaming. `ws_latency_compare.py` creates/deletes scratch model rows and compares whole-file unary arms; ASR single-chunk is separate. `scripts/verify_backlog.py` uses guarded isolated Redis and stub inference. `scripts/verify_persistence.sh` require owned P10 targets and compare exact semantics; consult their help and [operations](operations.md#verification-and-recovery). Fault fixtures perform guarded scratch resets during pytest; these are never normal-data recovery steps. `scripts/make_fixtures.py` refuses existing directories; benchmark outputs refuse overwrite.
 
 The [CI workflow](../.github/workflows/tests.yml) uses fresh PostgreSQL/Redis service containers and the tracked proto with Python 3.11; pushes to dev/mm branches and PRs into dev are separate events. Local helper status records reusable service/image IDs. No reported test-count growth is a coverage percentage. A collection count includes parameter cases, and parameterized IDs below are taken from actual collection, not counting function definitions. Warnings/skips are reported by actual pytest output, never suppressed to claim acceptance. Full real-model accuracy, hostile input robustness, GPU, HA, deployment security and broad performance remain outside these tests.
 
@@ -220,11 +287,11 @@ Catalog source: `python -m pytest --collect-only -q`, executed in the guarded de
 | [test_queue.py](../tests/test_queue.py)                               |               4 |
 | [test_queue_lifecycle.py](../tests/test_queue_lifecycle.py)           |              48 |
 | [test_registry.py](../tests/test_registry.py)                         |              51 |
-| [test_test_safety.py](../tests/test_test_safety.py)                   |              39 |
+| [test_test_safety.py](../tests/test_test_safety.py)                   | 61 |
 | [test_upload_limits.py](../tests/test_upload_limits.py)               |              16 |
 | [test_websocket.py](../tests/test_websocket.py)                       |              30 |
 | [test_ws_client.py](../tests/test_ws_client.py)                       |               7 |
-| **Total**                                                             |         **472** |
+| **Total**                                                             | **494** |
 
 ### test_account_limits.py
 
@@ -570,6 +637,21 @@ Source: [tests/test_test_safety.py](../tests/test_test_safety.py). All families 
 | `test_cleanup_and_disconnect_after_early_exception` — cleanup and disconnect after early exception               | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | monkeypatch                            | pytest.raises(RuntimeError, match='injected')               |
 | `test_existing_data_is_refused_and_preserved` — existing data is refused and preserved                           | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | monkeypatch                            | pytest.raises(RuntimeError, match='non-test&#124;existing') |
 | `test_cleanup_refuses_unexpected_data_without_deleting` — cleanup refuses unexpected data without deleting       | [unexpected-user], [changed-seed]                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | monkeypatch, state                     | pytest.raises(RuntimeError, match='non-test&#124;seed')     |
+
+The final-correction lifecycle cases below use `fault_lifecycle` with controlled Docker/Redis mocks; real stopped/running-container verification is separate. They preserve all earlier safety assertions.
+
+| Family | Every collected parameter case | Assertion summary |
+|---|---|---|
+| `test_fault_container_restores_prior_state` | `[True-False-local-True-False-actions0]`, `[True-True-local-True-True-actions1]`, `[False-False-local-True-False-actions2]`, `[False-False-ci-False-False-actions3]`, `[True-False-ci-True-False-actions4]`, `[True-True-ci-True-True-actions5]` | Preserves identity/state; local creation retained/reused, CI creation removed; no pull and isolated config. |
+| `test_fault_container_refuses_unowned_without_mutation` | `—` | No run/start/stop/rm for unowned existing container. |
+| `test_fault_container_setup_failure_restores_state` | `[factory]`, `[connection]`, `[timeout]`, `[version]` | Construction, connection, timeout and Redis-version failures restore stopped state. |
+| `test_fault_container_body_failure_restores_state` | `—` | Body error propagated; client closed; retained container stopped. |
+| `test_fault_client_close_failure_still_restores_container` | `—` | Client-close failure surfaces while container stop still executes. |
+| `test_fault_container_cleanup_failure_is_surfaced` | `[local-True-stop]`, `[ci-False-rm]` | Failed stop/removal surfaces and uses immutable ID. |
+| `test_fault_docker_inspection_failure_never_creates` | `[ps]`, `[inspect]` | Listing/inspection failure never authorizes container mutation. |
+| `test_fault_container_isolation_checked_before_start` | `[memory]`, `[storage]`, `[binding]` | Memory/storage/binding guard rejection precedes start. |
+| `test_fault_post_start_inspection_failure_restores_state` | `—` | Post-start inspection failure still stops the retained ID. |
+| `test_fault_cleanup_errors_preserve_body_and_close_context` | `—` | Body and client-close errors remain chained when stop also fails. |
 
 ### test_upload_limits.py
 
