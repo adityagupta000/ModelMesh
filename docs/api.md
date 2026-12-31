@@ -136,7 +136,7 @@ Authorization: Bearer <api key>
   "status": "queued",
   "model": "doc-ocr",
   "version": "v1"
-} 
+}
 ```
 
 Order of checks (this matters for which error you see and what counts against your limit):
