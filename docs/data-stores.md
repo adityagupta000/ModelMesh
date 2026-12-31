@@ -6,7 +6,7 @@ What lives in Postgres, Redis and ClickHouse, with exact keys, lifetimes and the
 | ------------------- | ----------------------------------------------------------------- | -------------------------------------------------- |
 | **Postgres 16**     | Users, API keys, the model registry                               | Yes                                                |
 | **Redis 7**         | Job stream, payloads, job status and results, rate-limit counters | Yes                                                |
-| **ClickHouse 24.8** | Best-effort final-attempt rows (metrics)                                | No. Kubernetes only, and only if you apply the DDL |
+| **ClickHouse 24.8** | Best-effort final-attempt rows (metrics)                          | No. Kubernetes only, and only if you apply the DDL |
 
 ## Postgres
 
@@ -61,7 +61,7 @@ erDiagram
 | `users`    | `password_hash` is bcrypt. Email is unique                                                                                                                                                                                                          |
 | `api_keys` | Only the **SHA-256 hex** of the key is stored; the raw key is shown once at creation. `rate_limit_per_min` defaults to 60. `is_admin` and `revoked` default to false. Deleting a user cascades to their keys                                        |
 | `models`   | `UNIQUE (name, version)`. Constraints (named): `protocol` in `http`/`grpc`; `status` in `active`/`disabled`/`deleted`; `canary_percent` between 0 and 100 (default 0, not null). `supports_streaming` defaults to false. `version` defaults to `v1` |
-| `requests` | Unused by runtime gateway/worker paths; test and safety fixtures inspect it. Its schema is defined in `db/init.sql` and the Kubernetes ConfigMap ; preserve the table and its existing rows                                                                                                     |
+| `requests` | Unused by runtime gateway/worker paths; test and safety fixtures inspect it. Its schema is defined in `db/init.sql` and the Kubernetes ConfigMap ; preserve the table and its existing rows                                                         |
 
 The extension `pgcrypto` is created by `init.sql`; the admin-promotion SQL below relies on its `digest()` function.
 
@@ -252,37 +252,37 @@ The following is the complete fresh-install column contract from
 is used when a column is omitted; it does not prohibit explicit SQL NULL unless
 the column is non-null. API schemas can impose stronger rules than this DDL.
 
-| Table | Column | SQL type | Nullable | Default / relationship |
-|---|---|---|---|---|
-| users | id | UUID | no | gen_random_uuid(); primary key |
-| users | email | TEXT | no | none; unique |
-| users | password_hash | TEXT | no | none; bcrypt hash, no plaintext password |
-| users | created_at | TIMESTAMPTZ | yes | now() |
-| api_keys | id | UUID | no | gen_random_uuid(); primary key |
-| api_keys | user_id | UUID | no | users(id), ON DELETE CASCADE |
-| api_keys | key_hash | TEXT | no | none; unique SHA-256 hex |
-| api_keys | rate_limit_per_min | INT | no | 60; CHECK 1–1000 |
-| api_keys | is_admin | BOOLEAN | no | FALSE |
-| api_keys | created_at | TIMESTAMPTZ | yes | now() |
-| api_keys | revoked | BOOLEAN | no | FALSE |
-| models | id | UUID | no | gen_random_uuid(); primary key |
-| models | name | TEXT | no | none; unique together with version |
-| models | version | TEXT | no | 'v1'; unique together with name |
-| models | worker_name | TEXT | no | none; queue stream selector |
-| models | protocol | TEXT | no | none; CHECK http/grpc |
-| models | endpoint | TEXT | no | none; direct transport destination |
-| models | status | TEXT | no | 'active'; CHECK active/disabled/deleted |
-| models | supports_streaming | BOOLEAN | no | FALSE |
-| models | canary_percent | INT | no | 0; CHECK 0–100 |
-| models | description | TEXT | yes | none |
-| models | created_at | TIMESTAMPTZ | yes | now() |
-| requests | id | UUID | no | gen_random_uuid(); primary key |
-| requests | api_key_id | UUID | yes | api_keys(id), default NO ACTION |
-| requests | model_id | UUID | yes | models(id), default NO ACTION |
-| requests | model_type | TEXT | no | none |
-| requests | status | TEXT | no | none; comment is not a CHECK constraint |
-| requests | latency_ms | INT | yes | none; no nonnegative CHECK |
-| requests | created_at | TIMESTAMPTZ | yes | now() |
+| Table    | Column             | SQL type    | Nullable | Default / relationship                   |
+| -------- | ------------------ | ----------- | -------- | ---------------------------------------- |
+| users    | id                 | UUID        | no       | gen_random_uuid(); primary key           |
+| users    | email              | TEXT        | no       | none; unique                             |
+| users    | password_hash      | TEXT        | no       | none; bcrypt hash, no plaintext password |
+| users    | created_at         | TIMESTAMPTZ | yes      | now()                                    |
+| api_keys | id                 | UUID        | no       | gen_random_uuid(); primary key           |
+| api_keys | user_id            | UUID        | no       | users(id), ON DELETE CASCADE             |
+| api_keys | key_hash           | TEXT        | no       | none; unique SHA-256 hex                 |
+| api_keys | rate_limit_per_min | INT         | no       | 60; CHECK 1–1000                         |
+| api_keys | is_admin           | BOOLEAN     | no       | FALSE                                    |
+| api_keys | created_at         | TIMESTAMPTZ | yes      | now()                                    |
+| api_keys | revoked            | BOOLEAN     | no       | FALSE                                    |
+| models   | id                 | UUID        | no       | gen_random_uuid(); primary key           |
+| models   | name               | TEXT        | no       | none; unique together with version       |
+| models   | version            | TEXT        | no       | 'v1'; unique together with name          |
+| models   | worker_name        | TEXT        | no       | none; queue stream selector              |
+| models   | protocol           | TEXT        | no       | none; CHECK http/grpc                    |
+| models   | endpoint           | TEXT        | no       | none; direct transport destination       |
+| models   | status             | TEXT        | no       | 'active'; CHECK active/disabled/deleted  |
+| models   | supports_streaming | BOOLEAN     | no       | FALSE                                    |
+| models   | canary_percent     | INT         | no       | 0; CHECK 0–100                           |
+| models   | description        | TEXT        | yes      | none                                     |
+| models   | created_at         | TIMESTAMPTZ | yes      | now()                                    |
+| requests | id                 | UUID        | no       | gen_random_uuid(); primary key           |
+| requests | api_key_id         | UUID        | yes      | api_keys(id), default NO ACTION          |
+| requests | model_id           | UUID        | yes      | models(id), default NO ACTION            |
+| requests | model_type         | TEXT        | no       | none                                     |
+| requests | status             | TEXT        | no       | none; comment is not a CHECK constraint  |
+| requests | latency_ms         | INT         | yes      | none; no nonnegative CHECK               |
+| requests | created_at         | TIMESTAMPTZ | yes      | now()                                    |
 
 Primary-key and unique constraints create their supporting indexes. The explicit
 partial index `api_keys_active_user_idx(user_id) WHERE revoked = FALSE` supports
