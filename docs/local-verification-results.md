@@ -69,7 +69,7 @@ no per-job end-to-end timestamps were retained for that schedule. Its 0.031-seco
 final drain is not inference latency. The default 2,250-arrival schedule was not
 run. The historical root report below has zero accepted inference requests.
 
-The final gate collected/passed **472 tests**; the separate benchmark suite passed
+The Phase 11 final gate collected/passed **472 tests**; the separate benchmark suite passed
 **38**, with zero failures/skips/warnings. The preceding unchanged baseline passed 434. Two complete real-worker smokes passed (21.85 and 20.71 s), plus interrupted
 cleanup (14.11 s); their eight sequential latency samples validated both models.
 Earlier new-test loop-scope and zero-clock failures are retained, followed by
@@ -105,6 +105,62 @@ Worked OCR speedup: (18/10.594)/(18/12.407)=1.171134604492412; efficiency is 100
 The contained summary additionally records enqueue and first-observed-terminal distributions, socket ready/final boundaries, sampled Redis/CPU/memory and consumer participation. Resource peaks are sampled or kernel lifetime peaks as labeled, not continuous bounds. The page request is n=1 and separate from scaling. Pooled tiny-fixture rates do not predict large-page throughput.
 
 ## Historical reconciliation boundaries
+
+### Test-count progression
+
+| Checkpoint | Cases passed | Evidence and interpretation |
+|---|---:|---|
+| Original baseline | 102 | Six retained historical stdout runs record 102 passes and eight warnings; these are not current-suite results. |
+| P01 isolated tests | 141 | Reported checkpoint; raw local stdout was not recovered in the documentation verification record. Treat as reported history. |
+| P04 lifecycle | 220 | Historical collected/passed gate; zero failures/skips, two warnings. |
+| P05 recovery | 236 | Historical collected/passed gate; zero failures/skips, two warnings. |
+| P06 replay | 266 | Historical collected/passed gate; zero failures/skips, two warnings. |
+| P07 accounts | 292 | Historical collected/passed gate; zero failures/skips, two warnings. |
+| P08 direct transports | 371 | Historical collected/passed gate; zero failures/skips/warnings. |
+| P09 registry | 434 | Historical collected/passed gate; zero failures/skips/warnings. |
+| P10 persistence | 434 | Unchanged historical suite count; separate persistence experiments are not extra pytest cases. |
+| P11 measurements | 472 | Historical collected/passed gate; 38 benchmark cases are a subset, not 38 additional cases. |
+| Final correction | 494 | 472 + 22 fault-lifecycle safety cases; current collected suite. See [test catalog](testing.md#collected-regression-catalog). |
+
+These counts describe executions, including parameter cases, rather than line or
+behavior coverage. No intermediate count is inferred for an unlisted phase.
+Historical raw logs are not tracked reproduction inputs; a new developer can
+collect and run the current suite from the tracked tests, while independently
+replaying each old revision also requires its historical environment and inputs.
+
+### Worked historical calculations
+
+For the original controlled trim trial, missing IDs are the set difference
+`accepted − retained`: 12,000 − 10,024 = **1,976**. The corrected trial offered
+12,000, accepted 10,000 and explicitly refused 2,000: acceptance is
+`10,000/12,000 × 100 = 83.333%`; refusal is `16.667%`. Exact accepted, retained and
+successful terminal sets matched, so missing accepted IDs were zero. The workload
+used stub inference after admission, not 10,000 real OCR jobs. The current
+[guarded backlog command](operations.md#isolated-backlog-verification) can repeat
+the supported correctness experiment on its own isolated Redis.
+
+In the two-job stub retry experiment, healthy B's observed wait decreased from
+14.054 seconds to 0.037 seconds: absolute reduction `14.054 − 0.037 = 14.017 s`,
+relative reduction `(14.054 − 0.037)/14.054 × 100 = 99.737%` after rounding.
+The execution order changed from A,A,A,A,B to A,B,A,A,A. This demonstrates removal
+of blocking retry sleep in that controlled case, not a model throughput gain.
+
+The keyed submission trial produced one distinct job ID from 20 matching calls,
+versus 20 IDs without replay protection: `(20 − 1)/20 × 100 = 95%` fewer IDs in
+that setup. Authentication/setup differences prevent a general workload claim;
+it measures submission deduplication, not inference exactly-once execution.
+The [idempotency tests](../tests/test_idempotency.py) additionally cover one owner
+using two API keys and concurrent requests.
+
+Each of the four persistence cases (restart, recreate, abrupt process exit and
+Kubernetes pod replacement) compared **seven acknowledged IDs with seven recovered
+IDs**, then checked semantic state and final outcomes: six successes and one
+intentional saved failure. `7/7 × 100 = 100%` is the observed recovery fraction in
+each fixture, not a guaranteed durability probability. Exact ID equality and
+payload/owner/binding/PEL/TTL checks matter more than a count alone. These old raw
+snapshots are private; [Operations](operations.md#verification-and-recovery)
+documents supported isolated reruns. Fully cold builds and fresh live ClickHouse
+schema verification remain unperformed.
 
 The original audit used exported snapshots, while subsequent verification recovered ignored raw files. Historical queue counts were 12,000 accepted, 10,024 retained and 1,976 missing in the controlled original trim trial; do not repeat the audit's unsupported 1,968 as that trial's raw count. Corrected admission refused excess work explicitly. The original Artillery artifact [http-report.json](../http-report.json) records 760 OCR errors, 764 ASR errors and 726 listing successes: 760+764+726=2,250 requests and zero accepted inference. Aggregate 2/4/29 ms quantiles therefore cannot be attributed to accepted inference.
 
