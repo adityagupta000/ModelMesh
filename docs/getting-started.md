@@ -324,6 +324,7 @@ The loop is a human walkthrough, not a benchmark. On timeout, preserve the job I
 ## Verification scope for these instructions
 
 The documentation verification used a detached Git-only clone for private configuration generation, Compose validation, deterministic fixture generation, dependency tests and real guarded smoke against the retained isolated services. Existing application images and weights were reused. The cold-build/new-cluster and destructive backup/restore branches are operator procedures inspected against source/manifests and historical evidence; they were not rerun merely for Markdown changes. No clean-builder timing or new Kubernetes runtime certification is claimed. On Windows, verify file ACLs separately: `chmod` through Python is not a complete Windows private-file ACL policy.
+
 ## Restarting a retained isolated profile
 
 Use the existing private `MINIKUBE_HOME`, `KUBECONFIG`, profile, context and Kubernetes version recorded by that installation. Do not substitute the fresh-install paths above, reset the profile or create a replacement cluster to repair management access. First verify the intended profile and preserve PVC identities:
